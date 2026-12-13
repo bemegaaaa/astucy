@@ -912,7 +912,8 @@ impl Game<'_> {
             );
         });
         let chest = self.armor[1].as_ref().map(|s| &*s.item);
-        if !self.own_invisible() {
+        let has_astucy_back = self.pvp.astucy.equipped_cosmetics.contains_key("back");
+        if !self.own_invisible() && !has_astucy_back {
             self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
         }
         self.player_ears_geometry(
@@ -949,6 +950,70 @@ impl Game<'_> {
             .map(|p| (p.dimensions.width, p.dimensions.height));
         let glints = preview_glint_quads(&verts, gui, wings.clone(), self.glint_frame);
         let quads = player_preview_quads_no_cull(verts, gui, fire, &atlas.sprites, wings);
+        emit_preview(batch, quads, glints, [x0, y0, x1, y1]);
+    }
+
+    /// Interactive 3D skin + equipped cosmetics preview for the Astucy Wardrobe.
+    pub(super) fn draw_cosmetics_preview(
+        &self,
+        batch: &mut HudBatch,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        size: f32,
+        yaw_deg: f32,
+    ) {
+        let Some(m) = self.player_model.as_ref() else {
+            return;
+        };
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let y_angle = ((cy - self.cursor.1) / 90.0).clamp(-0.6, 0.6);
+        let mut m = m.clone();
+        m.extra.model_scale = 0.0;
+        m.previous = m.position;
+        m.body_yaw = 180.0 + yaw_deg;
+        m.previous_body_yaw = m.body_yaw;
+        m.head_yaw = m.body_yaw;
+        m.previous_head_yaw = m.head_yaw;
+        m.head_pitch = -y_angle * 14.0;
+        m.previous_head_pitch = m.head_pitch;
+        m.extra.crouching = false;
+        let camera = glam::DVec3::new(m.position.x, m.position.y, m.position.z);
+        let atlas = &self.gui.atlas;
+        let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
+        let mut verts = Vec::new();
+        horizon_client::mobs::cem_anim::in_gui(|| {
+            horizon_client::mobs::render::render_with(
+                &m,
+                1.0,
+                camera,
+                &lookup,
+                240 | 240 << 8,
+                self.res.mob_data(),
+                &self.player_armor_layers(),
+                &mut verts,
+            );
+        });
+        let chest = self.armor[1].as_ref().map(|s| &*s.item);
+        let has_astucy_back = self.pvp.astucy.equipped_cosmetics.contains_key("back");
+        if !self.own_invisible() && !has_astucy_back {
+            self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        }
+        let picture = horizon_hooks::players::Pass::Picture;
+        self.own_layers_geometry(&m, picture, camera, 1.0, 240 | 240 << 8, &mut verts);
+        let wings_start = verts.len();
+        self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        let wings = wings_start..verts.len();
+        self.held_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, None, &mut verts);
+        self.head_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, &mut verts);
+        let gui = glam::Mat4::from_translation(glam::Vec3::new(cx, cy, 0.0))
+            * glam::Mat4::from_scale(glam::Vec3::new(size, size, -size))
+            * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.94, 0.0))
+            * glam::Mat4::from_rotation_z(std::f32::consts::PI)
+            * glam::Mat4::from_rotation_x((y_angle * 14.0).to_radians());
+        let glints = preview_glint_quads(&verts, gui, wings.clone(), self.glint_frame);
+        let quads = player_preview_quads_no_cull(verts, gui, None, &atlas.sprites, wings);
         emit_preview(batch, quads, glints, [x0, y0, x1, y1]);
     }
     /// The survival inventory's player box (`InventoryScreen`).

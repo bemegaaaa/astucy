@@ -3,16 +3,17 @@ launcher/src-tauri/target/
 launcher/node_modules/
 launcher/dist/
 launcher/src-tauri/gen/
+horizon/target/
+dist/
 
-# ---- Gradle (mod astucyc) ----
-mod/astucyc/build/
-mod/astucyc/.gradle/
-mod/astucyc/run/
-!mod/astucyc/gradle/wrapper/
-mod/astucyc/gradle/wrapper/*.jar.sha1
-
-# ---- tooling local (distribuição do gradle) ----
+# ---- ferramentas locais / caches / dados de usuario ----
 .tooling/
+assets/cosmetica-cache/
+astucy-cosmetics/
+accounts.json
+astucy_config.json
+*.env
+.env*
 
 # ---- lixo geral ----
 *.log

@@ -1,6 +1,6 @@
 [package]
 name = "launcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "Astucy Launcher"
 authors = ["Astucy"]
 edition = "2024"
@@ -45,8 +45,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [profile.release]
 codegen-units = 16
-lto = false
+lto = "thin"
 opt-level = 3
-incremental = true
 panic = "abort"
 strip = true

@@ -172,9 +172,16 @@ impl Game<'_> {
     fn other_players(&self) -> Vec<(&Mob, String)> {
         let mut out = Vec::new();
         let indices = first_mob_indices(&self.mobs);
+        let nametags_on = self.pvp.astucy.is_on("nametags");
         for (id, name) in self.remote_player_names() {
             if let Some(&index) = indices.get(&id) {
-                out.push((&self.mobs[index], name));
+                if nametags_on {
+                    if let Some(eff) = self.pvp.astucy.effective_other_nametag(id, &name) {
+                        out.push((&self.mobs[index], eff));
+                    }
+                } else {
+                    out.push((&self.mobs[index], name));
+                }
             }
         }
         out
@@ -183,8 +190,7 @@ impl Game<'_> {
     /// name, while that model shows in third person. Vanilla never names the
     /// camera entity (`LivingEntityRenderer.shouldShowName`).
     fn own_name_tag(&self) -> Option<(&Mob, String)> {
-        if !self.settings.extras.own_name_tag
-            || self.camera_type.first_person()
+        if self.camera_type.first_person()
             || self.sleeping.is_some()
             || self.spectator()
             || self.own_invisible()
@@ -192,6 +198,16 @@ impl Game<'_> {
             return None;
         }
         let m = self.player_model.as_ref()?;
+        if self.pvp.astucy.is_on("nametags") {
+            return self
+                .pvp
+                .astucy
+                .effective_own_nametag(&self.own_profile_name())
+                .map(|name| (m, name));
+        }
+        if !self.settings.extras.own_name_tag {
+            return None;
+        }
         Some((m, self.own_profile_name()))
     }
     /// The local player's profile name as others see it: the session's on a

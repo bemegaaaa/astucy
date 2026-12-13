@@ -191,10 +191,9 @@ pub struct CatalogEntry {
     pub client: bool,
 }
 
-/// Versões que possuem o mod oficial do Astucy Client.
-/// Snapshots ("26w13a") não entram — não têm perfil Fabric pronto.
+/// Versões nativas em Rust suportadas pelo Astucy Client.
 fn is_client_version(id: &str) -> bool {
-    crate::profile::has_client_mod(id)
+    rust_target_version(id).is_some()
 }
 
 /// Catálogo começa em 1.7.10 (ainda roda com Java 8/LWJGL 2) e só inclui
@@ -229,71 +228,30 @@ fn rust_target_version(id: &str) -> Option<&'static str> {
     }
 }
 
-pub fn catalog(force: bool) -> Result<Vec<CatalogEntry>, String> {
-    let meta = meta_dir();
-    std::fs::create_dir_all(&meta).ok();
-    let cache = meta.join("version_manifest_v2.json");
-    if force {
-        let _ = std::fs::remove_file(&cache);
-    }
-    let manifest = fetch_json(MANIFEST_URL, Some(&cache))?;
-    let Some(list) = manifest.get("versions").and_then(|v| v.as_array()) else {
-        return Err("manifest sem lista de versões".into());
-    };
-    let versions_root = mc_root().join("versions");
-    let mut out = Vec::with_capacity(list.len() + 2);
-    if horizon_available() {
-        let dir_263 = versions_root.join("26.3");
-        let res_ready = horizon_resources_dir()
-            .map(|d| d.join("horizon-resources.json").exists())
-            .unwrap_or(false);
-        let ready_263 = res_ready
-            || (dir_263.join("26.3.json").exists() && dir_263.join("26.3.jar").exists());
-        out.push(CatalogEntry {
+pub fn catalog(_force: bool) -> Result<Vec<CatalogEntry>, String> {
+    let dir_263 = mc_root().join("versions").join("26.3");
+    let res_ready = horizon_resources_dir()
+        .map(|d| d.join("horizon-resources.json").exists())
+        .unwrap_or(false);
+    let ready_263 = res_ready
+        || (dir_263.join("26.3.json").exists() && dir_263.join("26.3.jar").exists());
+    let bin_ready = horizon_available();
+    Ok(vec![
+        CatalogEntry {
             id: "26.3 (Rust)".to_string(),
             kind: "release".to_string(),
-            released: "Horizon Rust Engine · 26.3".to_string(),
-            installed: ready_263,
+            released: "Versão principal · 26.3".to_string(),
+            installed: bin_ready && ready_263,
             client: true,
-        });
-        out.push(CatalogEntry {
+        },
+        CatalogEntry {
             id: "1.8.9 (Rust)".to_string(),
-            kind: "release".to_string(),
-            released: "Horizon Rust Engine · 1.8.9 PvP".to_string(),
-            installed: ready_263,
+            kind: "beta".to_string(),
+            released: "Em beta · 1.8.9 PvP".to_string(),
+            installed: bin_ready && ready_263,
             client: true,
-        });
-    }
-    for v in list {
-        let Some(id) = v.get("id").and_then(|s| s.as_str()) else {
-            continue;
-        };
-        // só versões estáveis e a partir de 1.7.10 (nada de snapshot/beta/alpha)
-        if v.get("type").and_then(|s| s.as_str()) != Some("release") {
-            continue;
-        }
-        if !supported_release(id) {
-            continue;
-        }
-        let dir = versions_root.join(id);
-        out.push(CatalogEntry {
-            id: id.to_string(),
-            kind: v
-                .get("type")
-                .and_then(|s| s.as_str())
-                .unwrap_or("release")
-                .to_string(),
-            released: v
-                .get("releaseTime")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string(),
-            installed: dir.join(format!("{id}.json")).exists()
-                && dir.join(format!("{id}.jar")).exists(),
-            client: is_client_version(id),
-        });
-    }
-    Ok(out)
+        },
+    ])
 }
 
 /// Baixa (se faltar) o JSON da versão e o jar do cliente direto da Mojang.
@@ -1033,11 +991,19 @@ pub fn horizon_available() -> bool {
     horizon_dist_dir().is_some()
 }
 
-/// Verifica silenciosamente a última release em `bemegaaaa/astucy` no GitHub e atualiza
-/// `horizon-client.exe`, `astucyc-0.1.0.jar` e `launcher.exe` quando houver tag nova.
-pub fn check_github_updates() -> Result<Option<String>, String> {
+#[derive(Clone, Debug, Default)]
+pub struct UpdateReport {
+    pub latest_tag: String,
+    pub updated: bool,
+    pub launcher_updated: bool,
+    pub client_updated: bool,
+}
+
+/// Verifica a última release em `bemegaaaa/astucy` no GitHub e atualiza
+/// `horizon-client.exe`, `horizon-prepare.exe` e `launcher.exe` quando houver tag nova.
+pub fn check_github_updates() -> Result<UpdateReport, String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(12))
         .user_agent(concat!("Astucy-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("http: {e}"))?;
@@ -1063,7 +1029,12 @@ pub fn check_github_updates() -> Result<Option<String>, String> {
     let tag_file = h_root.join(".github-release-tag");
     let current_tag = std::fs::read_to_string(&tag_file).unwrap_or_default();
     if current_tag.trim() == tag {
-        return Ok(None);
+        return Ok(UpdateReport {
+            latest_tag: tag,
+            updated: false,
+            launcher_updated: false,
+            client_updated: false,
+        });
     }
 
     let assets = rel
@@ -1113,36 +1084,43 @@ pub fn check_github_updates() -> Result<Option<String>, String> {
         Ok(true)
     };
 
-    let mut updated = false;
-    if let Some(dist) = horizon_dist_dir() {
-        if download_asset(
-            &["horizon-client.exe", "horizon-client-windows-x64.exe"],
-            &dist.join("horizon-client.exe"),
-            true,
-        )? {
-            updated = true;
-        }
+    let dist = h_root.join("dist").join("horizon-windows-x64");
+    let mut client_updated = false;
+    if download_asset(
+        &["horizon-client.exe", "horizon-client-windows-x64.exe"],
+        &dist.join("horizon-client.exe"),
+        true,
+    )? {
+        client_updated = true;
     }
-    if let Ok(mods_dir) = crate::profile::mods_dir()
-        && download_asset(&["astucyc-0.1.0.jar"], &mods_dir.join("astucyc-0.1.0.jar"), false)?
-    {
-        updated = true;
+    if download_asset(
+        &["horizon-prepare.exe", "horizon-prepare-windows-x64.exe"],
+        &dist.join("horizon-prepare.exe"),
+        true,
+    )? {
+        client_updated = true;
     }
+
     let tag_ver = tag.trim_start_matches(['v', 'V']);
+    let mut launcher_updated = false;
     if tag_ver != env!("CARGO_PKG_VERSION")
         && let Ok(exe) = std::env::current_exe()
         && download_asset(&["launcher.exe", "Astucy-Launcher.exe"], &exe, true)?
     {
-        updated = true;
+        launcher_updated = true;
     }
 
+    let updated = client_updated || launcher_updated;
     if updated {
         let _ = std::fs::create_dir_all(&h_root);
         let _ = std::fs::write(&tag_file, format!("{tag}\n"));
-        Ok(Some(tag))
-    } else {
-        Ok(None)
     }
+    Ok(UpdateReport {
+        latest_tag: tag,
+        updated,
+        launcher_updated,
+        client_updated,
+    })
 }
 
 fn launch_horizon_rust(
@@ -1154,7 +1132,7 @@ fn launch_horizon_rust(
     let dist = horizon_dist_dir().ok_or_else(|| {
         fail(
             app,
-            "Motor Rust (Horizon 26.3) não encontrado em %LOCALAPPDATA%\\astucy\\horizon.",
+            "Astucy Client não encontrado em %LOCALAPPDATA%\\astucy\\horizon.",
         )
     })?;
     let is_189 = target_version == "1.8.9";
@@ -1175,7 +1153,7 @@ fn launch_horizon_rust(
         && p.mc.join("versions/26.3/26.3.jar").exists();
 
     if !ready_fast {
-        stage(app, "motor rust", 0, 5, "verificando Minecraft 26.3");
+        stage(app, "astucy", 0, 5, "verificando Minecraft 26.3");
         ensure_version(app, "26.3")?;
     }
 
@@ -1196,10 +1174,10 @@ fn launch_horizon_rust(
 
     if !check_ok {
         let v = version_json(&p.mc, "26.3")?;
-        stage(app, "motor rust", 1, 5, "verificando bibliotecas 26.3");
+        stage(app, "astucy", 1, 5, "verificando bibliotecas 26.3");
         let _ = resolve_libraries(&v, &p.mc.join("libraries"), &p.natives)?;
 
-        stage(app, "motor rust", 2, 5, "verificando assets 26.3");
+        stage(app, "astucy", 2, 5, "verificando assets 26.3");
         let _ = ensure_assets(app, &v, &p.mc)?;
 
         // 3. Baixar server-26.3.jar (exigido pelo horizon-prepare na 1ª execução)
@@ -1208,12 +1186,12 @@ fn launch_horizon_rust(
             let url = srv.get("url").and_then(|s| s.as_str()).unwrap_or("");
             let sha1 = srv.get("sha1").and_then(|s| s.as_str());
             if !url.is_empty() {
-                stage(app, "motor rust", 3, 5, "verificando server-26.3.jar");
+                stage(app, "astucy", 3, 5, "verificando server-26.3.jar");
                 download_to(url, &server_jar, sha1)?;
             }
         }
         if !server_jar.exists() {
-            return Err(fail(app, "server-26.3.jar ausente para preparar o Motor Rust."));
+            return Err(fail(app, "server-26.3.jar ausente para preparar os recursos do jogo."));
         }
 
         // Java 25 exigido pelos exporters do 26.3
@@ -1226,10 +1204,10 @@ fn launch_horizon_rust(
 
         stage(
             app,
-            "motor rust",
+            "astucy",
             4,
             5,
-            "preparando recursos nativos 26.3 (1ª vez)…",
+            "preparando recursos 26.3 (1ª vez)…",
         );
         let mut prep_cmd = std::process::Command::new(&prepare_exe);
         prep_cmd
@@ -1261,7 +1239,7 @@ fn launch_horizon_rust(
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 if let Ok(j) = serde_json::from_str::<Value>(&line) {
                     if let Some(msg) = j.get("message").and_then(|m| m.as_str()) {
-                        stage(app, "motor rust", 4, 5, msg);
+                        stage(app, "astucy", 4, 5, msg);
                     }
                     if let Some(err) = j.get("error").and_then(|m| m.as_str()) {
                         last_err = err.to_string();
@@ -1280,24 +1258,24 @@ fn launch_horizon_rust(
             };
             return Err(fail(
                 app,
-                &format!("Falha ao preparar recursos do Motor Rust: {detail}"),
+                &format!("Falha ao preparar recursos do jogo: {detail}"),
             ));
         }
     }
 
-    // 4. Iniciar horizon-client.exe (Astucy Client · Rust Engine)
+    // 4. Iniciar horizon-client.exe
     if is_189 {
         let _ = crate::profile::set_rust_addon_enabled("combat18", true);
     }
     stage(
         app,
-        "motor rust",
+        "astucy",
         5,
         5,
         if is_189 {
-            "iniciando Astucy Client 1.8.9 (Rust)"
+            "iniciando Astucy 1.8.9 (Beta)"
         } else {
-            "iniciando Astucy Client (Rust)"
+            "iniciando Astucy 26.3"
         },
     );
     let client_exe = dist.join("horizon-client.exe");
@@ -1981,14 +1959,15 @@ fn launch_inner(
         return Err(fail(app, "Nick só pode ter letras, números e _"));
     }
 
-    // Motor Rust (Horizon 26.3 / 1.8.9 — Astucy Native Rust Client):
-    let rust_ver = rust_target_version(version).or_else(|| {
-        (version == "26.3" && horizon_available() && load_user_settings().rust_engine)
-            .then_some("26.3")
-    });
-    if let Some(target_ver) = rust_ver {
-        return launch_horizon_rust(app, nick, session.as_ref(), target_ver);
-    }
+    // 100% Rust Engine (Horizon 26.3 / 1.8.9):
+    let target_ver = match rust_target_version(version) {
+        Some(v) => v,
+        None => "26.3",
+    };
+    return launch_horizon_rust(app, nick, session.as_ref(), target_ver);
+
+    #[allow(unreachable_code)]
+    let _ = base_version;
 
     // A versão pode não existir nesta máquina: baixa o JSON + jar da Mojang.
     ensure_version(app, version)?;
@@ -1996,10 +1975,7 @@ fn launch_inner(
     // SEMPRE FABRIC: injeta o loader + mod do Astucy da versão selecionada.
     let version = ensure_fabric_profile(app, version)?;
 
-    // módulo astucyc no perfil da versão + Fabric API compatível
-    let _ = crate::profile::sync_core_mod(&base_version);
-    stage(app, "mods", 0, 3, "verificando Fabric API");
-    crate::profile::ensure_fabric_api(&base_version).map_err(|e| fail(app, &e))?;
+    // (bloco legado Fabric/JVM removido)
     let p = paths(&version)?;
 
     stage(app, "versão", 0, 3, &version);
@@ -2395,17 +2371,13 @@ fn memory_mb() -> (u64, u64) {
     (0, 0)
 }
 
-/// RAM total/livre + todos os Java achados (para o painel Sistema).
+/// RAM total/livre e pasta do jogo (instantâneo, sem executar `java -version`).
 pub fn system_info() -> Value {
     let (total, avail) = memory_mb();
-    let java: Vec<Value> = java_candidates()
-        .into_iter()
-        .map(|(p, m)| json!({ "major": m, "path": p.display().to_string() }))
-        .collect();
     json!({
         "total_mb": total,
         "avail_mb": avail,
-        "java": java,
+        "java": [],
         "game_dir": mc_root().display().to_string(),
     })
 }

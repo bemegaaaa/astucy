@@ -57,6 +57,7 @@ mod agent_settings;
 mod allays;
 mod armor_stands;
 mod astucy;
+mod astucy_cosmetics;
 mod atlas_slots;
 mod attachment_sync;
 mod autosave;

@@ -119,6 +119,8 @@ enum Msg {
     LoginDone(Result<(), String>),
     Modrinth(Result<Vec<profile::SearchHit>, String>),
     ModInstalled(Result<String, String>),
+    UpdateCheck(Result<engine::UpdateReport, String>),
+    SysInfo(Value),
 }
 
 struct Login {
@@ -192,6 +194,10 @@ struct App {
     offline_mode: bool,
     account_open: bool,
     boot_at: f64,
+    update_status: String,
+    update_checking: bool,
+    update_restart_needed: bool,
+    update_latest_tag: String,
 }
 
 impl App {
@@ -297,6 +303,10 @@ impl App {
             nick_ready: false,
             account_open: false,
             boot_at: now(),
+            update_status: "Verificando atualizações…".into(),
+            update_checking: true,
+            update_restart_needed: false,
+            update_latest_tag: String::new(),
             login: Login {
                 open: false,
                 busy: false,
@@ -310,13 +320,17 @@ impl App {
             sys: None,
         };
 
-        std::thread::spawn(|| {
-            let _ = engine::check_github_updates();
+        let tx_upd = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx_upd.send(Msg::UpdateCheck(engine::check_github_updates()));
+        });
+        let tx_sys = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx_sys.send(Msg::SysInfo(engine::system_info()));
         });
         app.refresh_installed();
         app.refresh_mods();
         app.spawn_catalog(false);
-        app.sys = engine::system_info().into();
 
         if std::env::args().any(|a| a == "--play" || a == "-p") {
             app.autostart = true;
@@ -509,21 +523,27 @@ impl App {
 
     fn refresh_installed(&mut self) {
         self.installed = scan_installed();
-        if self.version.is_empty() {
-            if let Some(v) = self
-                .installed
-                .iter()
-                .find(|v| profile::has_client_mod(&v.name))
-                .or_else(|| self.installed.first())
-            {
+        if self.version.is_empty() || !self.installed.iter().any(|v| v.name == self.version) {
+            if let Some(v) = self.installed.first() {
                 self.version = v.name.clone();
             }
         }
     }
 
     fn refresh_mods(&mut self) {
-        let _ = profile::sync_core_mod(&self.version);
         self.mods = scan_mods(&self.version);
+    }
+
+    fn check_updates(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = "Verificando no GitHub…".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateCheck(engine::check_github_updates()));
+        });
     }
 
     fn default_account(&self) -> Option<&auth::AccountView> {
@@ -812,24 +832,40 @@ impl App {
                     self.launching = false;
                     match r {
                         Ok(_) => {
-                            let is_client = self.version.contains("Rust")
-                                || profile::has_client_mod(&self.version);
                             if self.close_on_play {
                                 self.close_at = Some(now() + 1.6);
-                            } else if is_client {
-                                self.toast("Astucy Client aberto. Bom jogo!", false);
                             } else {
-                                self.toast(
-                                    format!(
-                                        "{} aberto (Vanilla — mod do client disponível em 26.x, 1.21.4, 1.20.1, 1.8.9 e 1.7.10).",
-                                        self.version
-                                    ),
-                                    false,
-                                );
+                                self.toast("Astucy Client (Rust) aberto. Bom jogo!", false);
                             }
                         }
                         Err(e) => self.toast(e, true),
                     }
+                }
+                Msg::UpdateCheck(r) => {
+                    self.update_checking = false;
+                    match r {
+                        Ok(rep) => {
+                            self.update_latest_tag = rep.latest_tag.clone();
+                            if rep.updated {
+                                self.update_restart_needed = rep.launcher_updated;
+                                self.update_status = format!("Atualizado para {}", rep.latest_tag);
+                                self.toast(
+                                    format!("Atualizado para {} via GitHub!", rep.latest_tag),
+                                    false,
+                                );
+                                self.refresh_installed();
+                                self.spawn_catalog(true);
+                            } else {
+                                self.update_status = format!("Em dia ({})", rep.latest_tag);
+                            }
+                        }
+                        Err(e) => {
+                            self.update_status = format!("Erro ao verificar: {e}");
+                        }
+                    }
+                }
+                Msg::SysInfo(v) => {
+                    self.sys = Some(v);
                 }
                 Msg::LoginCode(r) => match r {
                     Ok(v) => {
@@ -876,7 +912,7 @@ impl App {
             self.stage = engine::last_stage();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-        if self.catalog_busy || self.install_id.is_some() || self.login.busy {
+        if self.catalog_busy || self.install_id.is_some() || self.login.busy || self.update_checking {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         if self.pane == Pane::Home && !self.launching {
@@ -1062,7 +1098,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 pill_dot(ui, mode, signed, p);
                 ui.add_space(8.0);
-                chip(ui, &self.version, p);
+                chip(ui, &display_version(&self.version), p);
             });
         });
 
@@ -1114,16 +1150,14 @@ impl App {
             egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(26.0, 22.0))),
             |ui| {
                 ui.horizontal(|ui| {
-                    let badge_txt = if self.version.starts_with("1.8.9") && self.version.contains("Rust") {
-                        "ASTUCY · MOTOR RUST 1.8.9"
-                    } else if self.version.contains("Rust") {
-                        "ASTUCY · MOTOR RUST 26.3"
+                    let badge_txt = if self.version.starts_with("1.8.9") {
+                        "ASTUCY 1.8.9 · BETA"
                     } else {
-                        "MINECRAFT: JAVA EDITION"
+                        "ASTUCY 26.3"
                     };
                     pill_outline(ui, badge_txt, p);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        chip(ui, &self.version, p);
+                        chip(ui, &display_version(&self.version), p);
                     });
                 });
 
@@ -1634,7 +1668,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.columns(4, |cols| {
-                    stat(&mut cols[0], "VERSÃO", &self.version, p);
+                    stat(&mut cols[0], "VERSÃO", &display_version(&self.version), p);
                     stat(&mut cols[1], "MODS ATIVOS", &format!("{mods_on}"), p);
                     stat(&mut cols[2], "MEMÓRIA", &format!("{} MB", self.ram), p);
                     stat(
@@ -1654,7 +1688,7 @@ impl App {
     fn versions(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
         ui.horizontal(|ui| {
-            text(ui, "Versões", 24.0, p.text, true);
+            text(ui, "Versões (Rust)", 24.0, p.text, true);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pill_button(ui, "Atualizar", false, p).clicked() {
                     self.catalog_loaded = false;
@@ -1665,119 +1699,73 @@ impl App {
         ui.add_space(4.0);
         text(
             ui,
-            "Catálogo oficial, de 1.7.10 até a mais recente, agrupado por família.",
+            "Escolha a versão do Astucy Client para jogar.",
             11.5,
             p.dim,
             false,
         );
-        ui.add_space(14.0);
-
-        ui.horizontal(|ui| {
-            let search = egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Filtrar — 1.21, 1.7.10…")
-                .desired_width(300.0);
-            ui.add(search);
-            ui.add_space(10.0);
-            for (f, label) in [
-                (Filter::All, "Todas"),
-                (Filter::Client, "Client"),
-                (Filter::Legacy, "1.x"),
-                (Filter::Installed, "Instaladas"),
-            ] {
-                if pill_button(ui, label, self.filter == f, p).clicked() {
-                    self.filter = f;
-                }
-            }
-        });
-        ui.add_space(14.0);
+        ui.add_space(16.0);
 
         if !self.catalog_loaded {
-            text(ui, "Lendo o catálogo da Mojang…", 12.0, p.faint, false);
+            text(ui, "Carregando versões…", 12.0, p.faint, false);
             return;
         }
 
-        let q = self.query.trim().to_lowercase();
-        let mut groups: Vec<(String, Vec<engine::CatalogEntry>)> = Vec::new();
-        for v in &self.catalog {
-            if !q.is_empty() && !v.id.to_lowercase().contains(&q) {
-                continue;
-            }
-            let ok = match self.filter {
-                Filter::All => true,
-                Filter::Client => v.client,
-                Filter::Legacy => !v.client,
-                Filter::Installed => v.installed,
-            };
-            if !ok {
-                continue;
-            }
-            let fam = family_of(&v.id);
-            match groups.iter_mut().find(|(k, _)| *k == fam) {
-                Some((_, list)) => list.push(v.clone()),
-                None => groups.push((fam, vec![v.clone()])),
-            }
-        }
-
-        let mut toggle: Option<String> = None;
         let mut action: Option<CardAction> = None;
         let version = self.version.clone();
         let install_id = self.install_id.clone();
 
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (fam, list) in &groups {
-                    let open = !q.is_empty() || self.open_groups.contains(fam);
-                    let installed = list.iter().filter(|v| v.installed).count();
-                    if group_header(ui, fam, list.len(), installed, &list[0].id, list.iter().any(|v| v.client), open, p).clicked() {
-                        toggle = Some(fam.clone());
-                    }
-                    if open {
-                        ui.add_space(8.0);
-                        let card_w = ((ui.available_width() - 10.0) / 2.0).max(260.0);
-                        let mut i = 0;
-                        while i < list.len() {
+        for v in &self.catalog {
+            let is_sel = v.id == version;
+            let is_189_card = v.id.starts_with("1.8.9");
+            let busy = install_id.as_deref() == Some(v.id.as_str());
+            let title_lbl = if is_189_card { "1.8.9" } else { "26.3" };
+            let subtitle = if is_189_card {
+                "Em beta — PvP clássico 1.8.9, sword block-hit e suporte a packs 1.8."
+            } else {
+                "Versão principal — shaders, CIT Resewn, cosméticos e alta performance."
+            };
+            Frame::none()
+                .fill(if is_sel { p.accent_soft } else { p.surface })
+                .rounding(Rounding::same(14.0))
+                .stroke(Stroke::new(1.0_f32, if is_sel { p.accent } else { p.line }))
+                .inner_margin(Margin::symmetric(18.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                for k in 0..2 {
-                                    if i + k < list.len() {
-                                        let v = &list[i + k];
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(card_w, 64.0),
-                                            Layout::top_down(Align::Min),
-                                            |ui| {
-                                                if let Some(a) = version_card(
-                                                    ui,
-                                                    v,
-                                                    &version,
-                                                    install_id.as_deref(),
-                                                    p,
-                                                ) {
-                                                    action = Some(a);
-                                                }
-                                            },
-                                        );
-                                    } else {
-                                        ui.allocate_space(Vec2::new(card_w, 64.0));
-                                    }
+                                text(ui, title_lbl, 15.0, p.text, true);
+                                if is_189_card {
+                                    ui.add_space(8.0);
+                                    badge(ui, "beta", p);
+                                }
+                                if v.installed {
+                                    ui.add_space(6.0);
+                                    chip(ui, "pronta", p);
                                 }
                             });
-                            i += 2;
-                        }
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(6.0);
-                }
-                if groups.is_empty() {
-                    text(ui, "Nada aqui — ajuste o filtro.", 12.0, p.faint, false);
-                }
-            });
-
-        if let Some(fam) = toggle {
-            if !self.open_groups.remove(&fam) {
-                self.open_groups.insert(fam);
-            }
+                            ui.add_space(4.0);
+                            text(ui, subtitle, 11.0, p.dim, false);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_sel {
+                                badge(ui, "em uso", p);
+                            } else if v.installed {
+                                if accent_button(ui, "Usar", p).clicked() {
+                                    action = Some(CardAction::Use(v.id.clone()));
+                                }
+                            } else if busy {
+                                text(ui, "Preparando…", 11.0, p.faint, false);
+                            } else if chip_button(ui, "Preparar", p).clicked() {
+                                action = Some(CardAction::Install(v.id.clone()));
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
         }
+
         match action {
             Some(CardAction::Install(id)) => self.install(id),
             Some(CardAction::Use(id)) => {
@@ -1791,276 +1779,73 @@ impl App {
 
     fn mods(&mut self, ui: &mut egui::Ui) {
         let p = self.pal;
-        let is_rust = self.version.contains("Rust");
-        let ver = if self.version.is_empty() {
-            "—".to_string()
-        } else {
-            self.version.clone()
-        };
+        let is_189 = self.version.starts_with("1.8.9");
+        let ver_tag = if is_189 { "1.8.9 (Beta)" } else { "26.3" };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                text(ui, "Mods", 26.0, p.text, true);
+                text(ui, "Addons", 26.0, p.text, true);
                 ui.add_space(3.0);
-                let sub = if is_rust {
-                    let rust_tag = if self.version.starts_with("1.8.9") {
-                        "1.8.9 (Rust)"
-                    } else {
-                        "26.3 (Rust)"
-                    };
-                    format!(
-                        "{rust_tag} \u{2014} motor nativo em Rust. Mods .jar de Fabric não rodam aqui; ative os addons opcionais abaixo."
-                    )
-                } else {
-                    let loader = if ver == "1.8.9" || ver == "1.7.10" {
-                        "Legacy Fabric"
-                    } else {
-                        "Fabric"
-                    };
-                    format!(
-                        "{loader} {ver} \u{2014} baixa direto do Modrinth, já com as dependências obrigatórias."
-                    )
-                };
-                text(ui, &sub, 11.5, p.dim, false);
+                text(
+                    ui,
+                    &format!("{ver_tag} — módulos integrados ao Astucy Client (sincronizados com R-SHIFT)."),
+                    11.5,
+                    p.dim,
+                    false,
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if chip_button(ui, "Abrir pasta", p).clicked() {
-                    if let Ok(dir) = profile::mods_dir_for(&self.version) {
-                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                    } else {
-                        let _ = engine::open_folder("mods");
-                    }
+                    let _ = engine::open_folder("mods");
                 }
             });
         });
         ui.add_space(14.0);
 
-        if is_rust {
-            const RUST_ADDONS: &[(&str, &str, &str, bool)] = &[
-                ("modmenu", "Mod Menu", "Lista de módulos e configs no menu R-SHIFT", false),
-                ("mousetweaks", "Mouse Tweaks", "Arrastar itens rápido e scroll no inventário/baús", false),
-                ("cit", "CIT Resewn (CIT)", "Texturas customizadas de itens/armaduras estilo OptiFine (CIT)", true),
-                ("combat18", "1.8.9 Combat", "Combate clássico 1.8.9 (sem cooldown, sword block-hit e knockback 1.8)", false),
-                ("healthtag", "Player Health (Corações)", "Mostra corações de vida em cima da cabeça dos players (ajustável no R-SHIFT)", false),
-                ("blur", "Motion Blur", "Desfoque suave ao girar a câmera", false),
-                ("fullbright", "Fullbright", "Brilho máximo em cavernas e à noite", false),
-                ("zoom", "Zoom (C)", "Zoom suave segurando a tecla C", false),
-                ("crosshair", "Custom Crosshair", "Mira pixelada customizável no R-SHIFT", false),
-                ("viewmodel", "Viewmodel", "Escala e posição da mão/escudo/totem", false),
-                ("target", "Target HUD", "HUD com vida e info do alvo na mira", false),
-            ];
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                text(ui, "Addons opcionais do Astucy (Rust)", 15.0, p.text, true);
-                ui.add_space(4.0);
-                text(
-                    ui,
-                    "Sincronizado com astucy-rust.json — também pode ser ajustado dentro do jogo com R-SHIFT.",
-                    10.5,
-                    p.faint,
-                    false,
-                );
-                ui.add_space(10.0);
-                for &(id, title, desc, def_on) in RUST_ADDONS {
-                    let on = profile::rust_addon_enabled(id, def_on);
-                    Frame::none()
-                        .fill(p.surface)
-                        .rounding(Rounding::same(12.0))
-                        .stroke(Stroke::new(1.0_f32, p.line))
-                        .inner_margin(Margin::symmetric(16.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        text(ui, title, 12.5, p.name, true);
-                                        ui.add_space(6.0);
-                                        chip(ui, "rust", p);
-                                    });
-                                    text(ui, desc, 10.5, p.faint, false);
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if switch(ui, on, p).clicked() {
-                                        if let Err(e) = profile::set_rust_addon_enabled(id, !on) {
-                                            self.toast(e, true);
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-            return;
-        }
-
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 112.0).max(220.0);
-            let r = ui.add_sized(
-                [w, 38.0],
-                egui::TextEdit::singleline(&mut self.mr_query)
-                    .hint_text("Buscar no Modrinth \u{2014} sodium, zoom, motion blur\u{2026}"),
-            );
-            ui.add_space(8.0);
-            let go = ui.add_sized(
-                [100.0, 38.0],
-                egui::Button::new(
-                    RichText::new(if self.mr_busy { "Buscando\u{2026}" } else { "Buscar" })
-                        .size(12.0)
-                        .color(p.accent_ink)
-                        .font(FontId::new(12.0, FontFamily::Name("dmb".into()))),
-                )
-                .fill(if self.mr_busy { p.surface2 } else { p.accent })
-                .rounding(Rounding::same(10.0))
-                .stroke(Stroke::NONE),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (go.clicked() || enter) && !self.mr_busy {
-                self.search_modrinth();
-            }
-        });
-        ui.add_space(12.0);
-
+        const RUST_ADDONS: &[(&str, &str, &str, bool)] = &[
+            ("modmenu", "Mod Menu", "Lista de módulos e configs no menu R-SHIFT", false),
+            ("mousetweaks", "Mouse Tweaks", "Arrastar itens rápido e scroll no inventário/baús", false),
+            ("cit", "CIT Resewn (CIT)", "Texturas customizadas de itens/armaduras estilo OptiFine (CIT)", true),
+            ("combat18", "1.8.9 Combat", "Combate clássico 1.8.9 (sem cooldown, sword block-hit e knockback 1.8)", false),
+            ("healthtag", "Player Health (Corações)", "Mostra corações de vida em cima da cabeça dos players (ajustável no R-SHIFT)", false),
+            ("blur", "Motion Blur", "Desfoque suave ao girar a câmera", false),
+            ("fullbright", "Fullbright", "Brilho máximo em cavernas e à noite", false),
+            ("zoom", "Zoom (C)", "Zoom suave segurando a tecla C", false),
+            ("crosshair", "Custom Crosshair", "Mira pixelada customizável no R-SHIFT", false),
+            ("viewmodel", "Viewmodel", "Escala e posição da mão/escudo/totem", false),
+            ("target", "Target HUD", "HUD com vida e info do alvo na mira", false),
+        ];
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            third_party_disclaimer(ui, p);
-            ui.add_space(10.0);
-            if let Some(err) = self.mr_err.clone() {
-                text(ui, &err, 11.0, Color32::from_rgb(226, 86, 97), false);
-                ui.add_space(10.0);
-            }
-            if let Some(hits) = self.mr_hits.clone() {
-                if hits.is_empty() && !self.mr_busy {
-                    text(ui, "Nada encontrado pra essa versão.", 11.5, p.faint, false);
-                    ui.add_space(10.0);
+            for &(id, title, desc, def_on) in RUST_ADDONS {
+                if id == "combat18" && !is_189 {
+                    continue;
                 }
-                for h in hits {
-                    let installed = self.mods.iter().any(|m| {
-                        let name = m.name.to_lowercase();
-                        let slug = h.slug.to_lowercase();
-                        !slug.is_empty() && name.contains(&slug)
-                    });
-                    let itex = self.icon(ui.ctx(), Some(h.icon.clone()));
-                    if let Some(slug) =
-                        mod_result(ui, &h, self.installing.as_deref(), installed, itex.as_ref(), p)
-                    {
-                        self.install_mod(slug);
-                    }
-                    ui.add_space(8.0);
-                }
-            }
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                text(ui, "Instalados", 15.0, p.text, true);
-                ui.add_space(8.0);
-                chip(ui, &format!("{}", self.mods.len()), p);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if chip_button(ui, "Atualizar", p).clicked() {
-                        self.refresh_mods();
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            text(
-                ui,
-                "Desativar renomeia o .jar. Remover apaga o arquivo do perfil.",
-                10.5,
-                p.faint,
-                false,
-            );
-            ui.add_space(10.0);
-
-            let mut toggle: Option<usize> = None;
-            let mut remove: Option<usize> = None;
-            for (i, m) in self.mods.iter().enumerate() {
+                let on = profile::rust_addon_enabled(id, def_on);
                 Frame::none()
                     .fill(p.surface)
                     .rounding(Rounding::same(12.0))
                     .stroke(Stroke::new(1.0_f32, p.line))
-                    .inner_margin(Margin::symmetric(16.0, 9.0))
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    text(ui, &m.name, 12.5, p.name, true);
-                                    let lower = m.name.to_ascii_lowercase();
-                                    let is_core = [
-                                        "astucyc",
-                                        "fabric-api",
-                                        "legacy-fabric-api",
-                                        "sodium",
-                                        "lithium",
-                                        "iris",
-                                        "immediatelyfast",
-                                        "entityculling",
-                                        "ferritecore",
-                                        "modmenu",
-                                    ]
-                                    .iter()
-                                    .any(|k| lower.contains(k));
-                                    if is_core {
-                                        ui.add_space(6.0);
-                                        chip(ui, "core", p);
-                                    }
+                                    text(ui, title, 12.5, p.name, true);
+                                    ui.add_space(6.0);
+                                    chip(ui, "rust", p);
                                 });
-                                text(
-                                    ui,
-                                    &format!(
-                                        "{:.1} MB \u{b7} {}",
-                                        m.bytes as f64 / 1_048_576.0,
-                                        if m.enabled { "ativo" } else { "desativado" }
-                                    ),
-                                    10.0,
-                                    p.faint,
-                                    false,
-                                );
+                                text(ui, desc, 10.5, p.faint, false);
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if switch(ui, m.enabled, p).clicked() {
-                                    toggle = Some(i);
-                                }
-                                ui.add_space(10.0);
-                                let armed =
-                                    matches!(self.confirm_remove, Some((j, t)) if j == i && now() - t < 4.0);
-                                let label = if armed { "confirmar" } else { "remover" };
-                                let col = if armed {
-                                    Color32::from_rgb(226, 86, 97)
-                                } else {
-                                    p.dim
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label)
-                                                .size(10.0)
-                                                .color(col)
-                                                .font(FontId::new(10.0, FontFamily::Name("dm".into()))),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(8.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    remove = Some(i);
+                                if switch(ui, on, p).clicked() {
+                                    if let Err(e) = profile::set_rust_addon_enabled(id, !on) {
+                                        self.toast(e, true);
+                                    }
                                 }
                             });
                         });
                     });
-                ui.add_space(6.0);
-            }
-            if self.mods.is_empty() {
-                text(ui, "Nenhum mod na pasta do perfil.", 11.5, p.faint, false);
-            }
-            if let Some(i) = toggle {
-                self.toggle_mod(i);
-            }
-            if let Some(i) = remove {
-                let armed = matches!(self.confirm_remove, Some((j, t)) if j == i && now() - t < 4.0);
-                if armed {
-                    self.remove_mod(i);
-                } else {
-                    self.confirm_remove = Some((i, now()));
-                }
+                ui.add_space(8.0);
             }
         });
     }
@@ -2181,34 +1966,6 @@ impl App {
                 Vec2::new(col, 0.0),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    settings_card(ui, p, "Memória do jogo", |ui| {
-                        ui.horizontal(|ui| {
-                            text(ui, "Heap reservado", 12.0, p.name, true);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                badge(ui, &format!("{} MB", self.ram), p);
-                            });
-                        });
-                        ui.add_space(8.0);
-                        if ram_slider(ui, &mut self.ram, p) {
-                            self.save();
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            text(ui, "1 GB", 9.0, p.faint, false);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                text(ui, "8 GB", 9.0, p.faint, false);
-                            });
-                        });
-                        ui.add_space(6.0);
-                        text(
-                            ui,
-                            "O heap cresce sob demanda: abre rápido e ocupa menos RAM no menu.",
-                            10.5,
-                            p.faint,
-                            false,
-                        );
-                    });
-
                     settings_card(ui, p, "Resolução da janela", |ui| {
                         ui.horizontal(|ui| {
                             for (w, h) in [(1280u32, 720u32), (1600, 900), (1920, 1080)] {
@@ -2254,24 +2011,27 @@ impl App {
                         );
                     });
 
-                    settings_card(ui, p, "Flags de JVM", |ui| {
-                        let r = ui.add(
-                            egui::TextEdit::multiline(&mut self.jvm)
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("-XX:+UseG1GC ..."),
-                        );
-                        if r.lost_focus() {
-                            self.save();
-                        }
+                    settings_card(ui, p, "Atualizações (GitHub)", |ui| {
+                        ui.horizontal(|ui| {
+                            text(ui, &format!("Versão atual: v{}", env!("CARGO_PKG_VERSION")), 12.0, p.name, true);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                badge(ui, "auto-update", p);
+                            });
+                        });
                         ui.add_space(6.0);
-                        text(
-                            ui,
-                            "Aplicadas depois das flags do Astucy — o que você escrever aqui vence.",
-                            10.5,
-                            p.faint,
-                            false,
-                        );
+                        text(ui, &self.update_status, 11.0, p.dim, false);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if !self.update_checking && chip_button(ui, "Verificar agora", p).clicked() {
+                                self.check_updates();
+                            }
+                            if self.update_restart_needed && accent_button(ui, "Reiniciar agora", p).clicked() {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = std::process::Command::new(exe).spawn();
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                        });
                     });
                 },
             );
@@ -2541,6 +2301,34 @@ impl eframe::App for App {
                     }),
             )
             .show(ctx, |ui| {
+                if self.update_restart_needed {
+                    Frame::none()
+                        .fill(self.pal.accent_soft)
+                        .rounding(Rounding::same(10.0))
+                        .stroke(Stroke::new(1.0_f32, self.pal.accent))
+                        .inner_margin(Margin::symmetric(14.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                text(
+                                    ui,
+                                    &format!("Atualizado para {} via GitHub", self.update_latest_tag),
+                                    12.0,
+                                    self.pal.text,
+                                    true,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if accent_button(ui, "Reiniciar agora", self.pal).clicked() {
+                                        if let Ok(exe) = std::env::current_exe() {
+                                            let _ = std::process::Command::new(exe).spawn();
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
                 // transição de pane: fade + deslizar pra cima
                 let t = ((now() - self.pane_at) / 0.30 as f64) as f32;
                 let t = t.clamp(0.0, 1.0);
@@ -2748,14 +2536,15 @@ fn nav_item(ui: &mut egui::Ui, icon: u8, label: &str, on: bool, p: Pal) -> Respo
         ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
     }
     let col = mixc(p.dim, p.text, a);
+    let slide = hot * 2.5;
     let irect = egui::Rect::from_center_size(
-        rect.left_center() + Vec2::new(24.0, 0.0),
+        rect.left_center() + Vec2::new(24.0 + slide, 0.0),
         Vec2::splat(15.0),
     );
     nav_icon(ui.painter(), irect, icon, mixc(col, p.accent, sel));
     let fam = if on { "dmb" } else { "dm" };
     ui.painter().text(
-        rect.left_center() + Vec2::new(42.0, 0.0),
+        rect.left_center() + Vec2::new(42.0 + slide, 0.0),
         Align2::LEFT_CENTER,
         label,
         FontId::new(12.5, FontFamily::Name(fam.into())),
@@ -2822,49 +2611,62 @@ fn third_party_disclaimer(ui: &mut egui::Ui, p: Pal) {
 
 fn nav_icon(painter: &egui::Painter, r: egui::Rect, kind: u8, col: Color32) {
     let at = |x: f32, y: f32| r.min + Vec2::new(r.width() * x, r.height() * y);
-    let st = Stroke::new(1.4_f32, col);
+    let st = Stroke::new(1.5_f32, col);
     match kind {
-        // casa
+        // Início: casa contínua estilo Lucide + porta
         0 => {
-            let icon = 0;
-            let _ = icon;
-            painter.add(egui::Shape::convex_polygon(
-                vec![at(0.5, 0.02), at(0.02, 0.46), at(0.5, 0.34), at(0.98, 0.46)],
-                Color32::TRANSPARENT,
+            painter.line_segment([at(0.08, 0.44), at(0.50, 0.10)], st);
+            painter.line_segment([at(0.50, 0.10), at(0.92, 0.44)], st);
+            painter.line_segment([at(0.18, 0.37), at(0.18, 0.90)], st);
+            painter.line_segment([at(0.18, 0.90), at(0.82, 0.90)], st);
+            painter.line_segment([at(0.82, 0.90), at(0.82, 0.37)], st);
+            painter.line_segment([at(0.41, 0.90), at(0.41, 0.58)], st);
+            painter.line_segment([at(0.41, 0.58), at(0.59, 0.58)], st);
+            painter.line_segment([at(0.59, 0.58), at(0.59, 0.90)], st);
+        }
+        // Versões: camadas isométricas 3D (layers)
+        1 => {
+            painter.add(egui::Shape::closed_line(
+                vec![at(0.50, 0.10), at(0.92, 0.32), at(0.50, 0.54), at(0.08, 0.32)],
                 st,
             ));
-            painter.rect_stroke(
-                egui::Rect::from_min_max(at(0.16, 0.5), at(0.84, 0.98)),
-                Rounding::same(2.0),
+            painter.add(egui::Shape::line(
+                vec![at(0.08, 0.54), at(0.50, 0.76), at(0.92, 0.54)],
                 st,
-            );
+            ));
+            painter.add(egui::Shape::line(
+                vec![at(0.08, 0.74), at(0.50, 0.96), at(0.92, 0.74)],
+                st,
+            ));
         }
-        // versões: 2x2 blocos
-        1 => {
-            let a = egui::Rect::from_min_max(at(0.02, 0.06), at(0.46, 0.46));
-            let b = egui::Rect::from_min_max(at(0.54, 0.06), at(0.98, 0.46));
-            let c = egui::Rect::from_min_max(at(0.02, 0.54), at(0.46, 0.94));
-            let d = egui::Rect::from_min_max(at(0.54, 0.54), at(0.98, 0.94));
-            painter.rect_stroke(a, Rounding::same(2.5), st);
-            painter.rect_stroke(b, Rounding::same(2.5), st);
-            painter.rect_stroke(c, Rounding::same(2.5), st);
-            painter.rect_filled(d, Rounding::same(2.5), col);
-        }
-        // mods: quadrado com +
+        // Addons / Mods: cubo isométrico 3D
         2 => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(at(0.06, 0.06), at(0.94, 0.94)),
-                Rounding::same(3.5),
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    at(0.50, 0.08),
+                    at(0.88, 0.28),
+                    at(0.88, 0.72),
+                    at(0.50, 0.92),
+                    at(0.12, 0.72),
+                    at(0.12, 0.28),
+                ],
                 st,
-            );
-            painter.line_segment([at(0.5, 0.3), at(0.5, 0.7)], st);
-            painter.line_segment([at(0.3, 0.5), at(0.7, 0.5)], st);
+            ));
+            painter.line_segment([at(0.12, 0.28), at(0.50, 0.50)], st);
+            painter.line_segment([at(0.88, 0.28), at(0.50, 0.50)], st);
+            painter.line_segment([at(0.50, 0.50), at(0.50, 0.92)], st);
         }
-        // ajustes: sliders
+        // Ajustes: sliders com anéis limpos (sem linha atravessando)
         _ => {
-            for (y, kx) in [(0.22, 0.66), (0.5, 0.34), (0.78, 0.6)] {
-                painter.line_segment([at(0.02, y), at(0.98, y)], st);
-                painter.circle_filled(at(kx, y), 2.4, col);
+            for (y, kx) in [(0.22, 0.66), (0.50, 0.32), (0.78, 0.62)] {
+                let kr = 0.14;
+                if kx - kr > 0.04 {
+                    painter.line_segment([at(0.04, y), at(kx - kr, y)], st);
+                }
+                if kx + kr < 0.96 {
+                    painter.line_segment([at(kx + kr, y), at(0.96, y)], st);
+                }
+                painter.circle_stroke(at(kx, y), r.width() * kr, st);
             }
         }
     }
@@ -3142,44 +2944,84 @@ fn theme_pill(ui: &mut egui::Ui, light: &mut bool, pal: &mut Pal) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(74.0, 28.0), Sense::click());
     ui.painter()
         .rect_filled(rect, Rounding::same(14.0), p.surface2);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, p.line));
     let half = rect.width() / 2.0;
     let tt = ui
         .ctx()
-        .animate_bool_with_time(ui.id().with("theme"), *light, 0.20);
-    let knob = {
-        let kw = half - 4.0;
-        let kx = rect.min.x + 2.0 + tt * (rect.width() - kw - 4.0);
-        egui::Rect::from_min_size(
-            egui::pos2(kx, rect.min.y + 2.0),
-            Vec2::new(kw, rect.height() - 4.0),
-        )
-    };
+        .animate_bool_with_time(ui.id().with("theme"), *light, 0.22);
+    let e = ease_out_cubic(tt);
+    let kw = half - 4.0;
+    let kx = rect.min.x + 2.0 + e * (rect.width() - kw - 4.0);
+    let knob = egui::Rect::from_min_size(
+        egui::pos2(kx, rect.min.y + 2.0),
+        Vec2::new(kw, rect.height() - 4.0),
+    );
+    ui.painter().rect_filled(
+        knob.translate(Vec2::new(0.0, 1.0)),
+        Rounding::same(999.0),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+    );
     ui.painter().rect_filled(knob, Rounding::same(999.0), p.surface);
-    let (a, b) = (rect.center().x - half / 2.0, rect.center().x + half / 2.0);
-    // lua = círculo com um recorte; sol = círculo com raios
-    let moon_col = if *light { p.faint } else { p.text };
-    let mc = egui::pos2(a, rect.center().y);
-    ui.painter().circle_filled(mc, 4.2, moon_col);
-    ui.painter()
-        .circle_filled(mc + Vec2::new(2.0, -1.6), 3.4, p.surface2);
 
-    let sun_col = if *light { p.text } else { p.faint };
-    let sc = egui::pos2(b, rect.center().y);
-    ui.painter().circle_filled(sc, 2.6, sun_col);
-    for i in 0..4 {
-        let ang = i as f32 * std::f32::consts::FRAC_PI_4 * 1.0;
-        let d = Vec2::new(ang.cos(), ang.sin()) * 6.0;
+    let (a, b) = (rect.center().x - half / 2.0, rect.center().x + half / 2.0);
+    // Lua crescente vetorial real (sem recorte de círculo falso) + estrelinha
+    let moon_col = mixc(p.text, p.faint, tt);
+    let mc = egui::pos2(a + 0.5, rect.center().y);
+    let mut moon_mesh = egui::Mesh::default();
+    let steps = 18usize;
+    let r_out = 5.0_f32;
+    let r_in = 3.8_f32;
+    let in_off = Vec2::new(2.3, -1.6);
+    for i in 0..=steps {
+        let t = -0.35 + (i as f32 / steps as f32) * (std::f32::consts::PI * 1.38);
+        let p_out = mc + Vec2::new(t.cos(), t.sin()) * r_out;
+        let p_in = mc + in_off + Vec2::new(t.cos(), t.sin()) * r_in;
+        moon_mesh.vertices.push(egui::epaint::Vertex {
+            pos: p_out,
+            uv: egui::epaint::WHITE_UV,
+            color: moon_col,
+        });
+        moon_mesh.vertices.push(egui::epaint::Vertex {
+            pos: p_in,
+            uv: egui::epaint::WHITE_UV,
+            color: moon_col,
+        });
+    }
+    for i in 0..steps {
+        let k = (i * 2) as u32;
+        moon_mesh.indices.extend([k, k + 1, k + 2, k + 1, k + 3, k + 2]);
+    }
+    ui.painter().add(egui::Shape::mesh(moon_mesh));
+    // Estrelinha no modo escuro
+    let star_a = ((1.0 - tt) * 210.0) as u8;
+    if star_a > 10 {
+        let sc_star = mc + Vec2::new(4.2, -3.6);
+        let st_col = Color32::from_rgba_unmultiplied(moon_col.r(), moon_col.g(), moon_col.b(), star_a);
         ui.painter().line_segment(
-            [sc + d * 0.72, sc + d],
-            Stroke::new(1.2_f32, sun_col),
+            [sc_star - Vec2::new(1.5, 0.0), sc_star + Vec2::new(1.5, 0.0)],
+            Stroke::new(1.0_f32, st_col),
         );
-        let a2 = ang + std::f32::consts::FRAC_PI_2;
-        let d2 = Vec2::new(a2.cos(), a2.sin()) * 6.0;
         ui.painter().line_segment(
-            [sc + d2 * 0.72, sc + d2],
-            Stroke::new(1.2_f32, sun_col),
+            [sc_star - Vec2::new(0.0, 1.5), sc_star + Vec2::new(0.0, 1.5)],
+            Stroke::new(1.0_f32, st_col),
         );
     }
+
+    // Sol simétrico com 8 raios girando suavemente
+    let sun_col = mixc(p.faint, p.text, tt);
+    let sc = egui::pos2(b, rect.center().y);
+    let sun_rot = tt * std::f32::consts::FRAC_PI_4;
+    ui.painter().circle_filled(sc, 2.7, sun_col);
+    for i in 0..8 {
+        let ang = i as f32 * std::f32::consts::FRAC_PI_4 + sun_rot;
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        ui.painter().line_segment(
+            [sc + dir * 4.3, sc + dir * 6.2],
+            Stroke::new(1.3_f32, sun_col),
+        );
+    }
+
     if resp.clicked() {
         *light = !*light;
         *pal = palette(*light);
@@ -3309,6 +3151,16 @@ fn hairline(ui: &mut egui::Ui, p: Pal) {
         .hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, p.line));
 }
 
+fn display_version(id: &str) -> String {
+    if id.starts_with("1.8.9") {
+        "1.8.9 (Beta)".to_string()
+    } else if id.starts_with("26.3") {
+        "26.3".to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 fn version_picker(
     ui: &mut egui::Ui,
     current: &str,
@@ -3327,7 +3179,7 @@ fn version_picker(
     ui.painter().text(
         rect.left_center() + Vec2::new(15.0, 0.0),
         Align2::LEFT_CENTER,
-        current,
+        display_version(current),
         FontId::new(12.0, FontFamily::Name("dm".into())),
         p.name,
     );
@@ -3358,7 +3210,7 @@ fn version_picker(
                     if ui
                         .selectable_label(
                             v.name == current,
-                            RichText::new(&v.name)
+                            RichText::new(display_version(&v.name))
                                 .size(12.0)
                                 .color(if v.name == current { p.text } else { p.dim })
                                 .font(FontId::new(12.0, FontFamily::Name("dm".into()))),
@@ -3438,17 +3290,26 @@ fn play_button(ui: &mut egui::Ui, label: &str, sub: &str, busy: bool, p: Pal) ->
         mixc(p.accent, lighten(p.accent, 14), h)
     };
     ui.painter().rect_filled(body, Rounding::same(14.0), fill);
-    if !busy && resp.hovered() {
-        let sweep = ui.ctx().animate_value_with_time(
+    if !busy {
+        let sweep_hover = ui.ctx().animate_value_with_time(
             id.with("sweep"),
             if resp.hovered() { 1.0 } else { 0.0 },
-            0.60,
+            0.55,
         );
+        let ambient_cycle = (now() as f32 * 0.38) % 2.4;
+        let sweep = if resp.hovered() {
+            sweep_hover
+        } else if ambient_cycle < 0.75 {
+            ambient_cycle / 0.75
+        } else {
+            0.0
+        };
         let sa = (sweep * (1.0 - sweep) * 4.0).clamp(0.0, 1.0);
         if sa > 0.02 {
             let x = body.left() - 120.0 + sweep * (body.width() + 240.0);
             let cp = ui.painter().with_clip_rect(body);
-            let wa = Color32::from_rgba_unmultiplied(255, 255, 255, (92.0 * sa) as u8);
+            let alpha = if resp.hovered() { 92.0 } else { 42.0 };
+            let wa = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * sa) as u8);
             let top = body.top() + 6.0;
             let bot = body.bottom() - 6.0;
             cp.add(egui::Shape::convex_polygon(
@@ -3989,38 +3850,16 @@ fn read_settings(path: &PathBuf) -> Value {
 }
 
 fn scan_installed() -> Vec<Installed> {
-    let mut out = Vec::new();
-    if engine::horizon_available() {
-        out.push(Installed {
+    vec![
+        Installed {
             name: "26.3 (Rust)".to_string(),
             modified: u64::MAX,
-        });
-        out.push(Installed {
+        },
+        Installed {
             name: "1.8.9 (Rust)".to_string(),
             modified: u64::MAX - 1,
-        });
-    }
-    if let Ok(entries) = std::fs::read_dir(mc_root().join("versions")) {
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("astucy-fabric-") || name.starts_with("fabric-loader-") {
-                continue;
-            }
-            let modified = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            out.push(Installed { name, modified });
-        }
-    }
-    out.sort_by_key(|v| std::cmp::Reverse(v.modified));
-    out
+        },
+    ]
 }
 
 fn scan_mods(version: &str) -> Vec<ModFile> {

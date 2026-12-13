@@ -129,11 +129,23 @@ impl Game<'_> {
                 self.cosmetics.emotes.owned = read_folder(std::path::Path::new(&dir));
             }
         }
+        let builtins = {
+            self.pvp.astucy.ensure_cosmetics_loaded();
+            self.pvp.astucy.cosmetic_emotes()
+        };
+        for item in builtins {
+            if !self.cosmetics.emotes.owned.iter().any(|e| e.id == item.id) {
+                self.cosmetics.emotes.owned.push(item);
+            }
+        }
         &self.cosmetics.emotes.owned
     }
 
-    /// An emote's name: the catalogue's, else its id in words (`wave_hello`: "Wave hello").
+    /// An emote's name: the Astucy catalog's, else the service catalogue's, else its id in words.
     pub(in crate::game) fn emote_name(&self, id: &str) -> String {
+        if let Some(c) = self.pvp.astucy.cosmetics_catalog.iter().find(|c| c.id == id) {
+            return c.name.clone();
+        }
         let names = self.cosmetics.emotes.names.get(id);
         let lang = horizon_client::lang::code();
         if let Some(name) = names.and_then(|n| n.get(&lang).or_else(|| n.get("en_us"))) {

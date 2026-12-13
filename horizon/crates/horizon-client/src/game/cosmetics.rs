@@ -422,6 +422,8 @@ struct Said {
     playing: Option<(String, bool)>,
     /// A folder's first emote, which mannequins play.
     first: Option<Arc<Item>>,
+    /// Astucy Wardrobe local cosmetics for the player's own model (works offline & singleplayer).
+    own_override: Option<horizon_cosmetics::Worn>,
 }
 
 impl Said {
@@ -618,11 +620,23 @@ impl Seat {
         if !(styles || said.marks) {
             return None;
         }
-        let uuid = self.uuid_of(m)?;
-        let mut frame = self.client.as_ref()?.frame();
-        let mark = (said.marks && frame.horizon(uuid)).then_some(MARK);
-        let worn = if styles { frame.worn(uuid) } else { None };
-        drop(frame);
+        let uuid = self.uuid_of(m);
+        let (mark, mut worn) = if let (Some(uuid), Some(client)) = (uuid, self.client.as_ref()) {
+            let mut frame = client.frame();
+            let mark = (said.marks && frame.horizon(uuid)).then_some(MARK);
+            let worn = if styles { frame.worn(uuid) } else { None };
+            (mark, worn)
+        } else {
+            (None, None)
+        };
+        if own && styles {
+            if let Some(ov) = said.own_override.as_ref().filter(|w| !w.is_empty()) {
+                worn = Some(ov.clone());
+            }
+        }
+        if mark.is_none() && worn.is_none() {
+            return None;
+        }
         let others = if said.others_shown {
             Others::Shown
         } else {
@@ -717,8 +731,12 @@ impl Seat {
             let (t, w) = p.at(ticks)?;
             (p.item.vertices > 0).then(|| (p.item.clone(), t, w))
         });
+        let own_ov = (own && said.mine)
+            .then(|| said.own_override.as_ref().filter(|w| !w.is_empty()).cloned())
+            .flatten();
+        let has_own_ov = own_ov.is_some();
         let client = self.client.as_ref().filter(|_| bodies);
-        let worn = client.and_then(|c| worn_of(c, &self.said, own, || self.uuid_of(m)));
+        let worn = own_ov.or_else(|| client.and_then(|c| worn_of(c, &self.said, own, || self.uuid_of(m))));
         // Items on one bone (a back item, a shoulder pet and a shirt ride the body) share its
         // matrix: the head, the body and the two arms at most.
         let mut bones: [Option<(Bone, [[f32; 4]; 4])>; 4] = [None; 4];
@@ -733,7 +751,13 @@ impl Seat {
                 continue;
             }
             // Covered by gear, or drawn by no bone (a name tag style).
-            if emoting.is_none() && covered(m.gear, item.slot) {
+            // Astucy Wardrobe Back items override the player's cape so wings are never hidden.
+            let is_covered = if has_own_ov && item.slot == Slot::Back {
+                false
+            } else {
+                covered(m.gear, item.slot)
+            };
+            if emoting.is_none() && is_covered {
                 continue;
             }
             let Some(uv) = self.uv(item, |id| draw.sprite(id)) else {
@@ -771,10 +795,19 @@ impl Seat {
 
     /// The window's own companion while its body is out of view.
     fn first_person(&mut self, m: &PlayerModel, draw: &mut dyn PlayerDraw) {
-        let Some(client) = self.client.as_ref().filter(|_| !m.invisible) else {
+        if m.invisible {
             return;
-        };
-        let Some(worn) = worn_of(client, &self.said, true, || self.uuid_of(m)) else {
+        }
+        let own_ov = self
+            .said
+            .mine
+            .then(|| self.said.own_override.as_ref().filter(|w| !w.is_empty()).cloned())
+            .flatten();
+        let worn = own_ov.or_else(|| {
+            let client = self.client.as_ref()?;
+            worn_of(client, &self.said, true, || self.uuid_of(m))
+        });
+        let Some(worn) = worn else {
             return;
         };
         if let Some(item) = worn.iter().find(|i| i.slot == Slot::Companion) {
@@ -879,10 +912,12 @@ impl Game<'_> {
         let extras = &self.settings.extras;
         let playing = self.cosmetics.emotes.sending();
         let pull = self.cosmetics.emotes.pull();
+        let own_override = self.pvp.astucy.equipped_worn();
         service(|s| {
             let said = &mut s.said;
             said.settings(extras);
             said.pull = pull;
+            said.own_override = own_override;
             if said.playing.as_ref().map(|(id, l)| (id.as_str(), *l)) != playing {
                 said.playing = playing.map(|(id, l)| (id.to_owned(), l));
             }

@@ -110,6 +110,7 @@ struct SavedModState {
 
 fn default_true() -> bool { true }
 fn default_fg() -> u32 { 0xECEFF3 }
+fn default_seed() -> u32 { 1337 }
 fn default_crosshair_pixels() -> [u32; 17] {
     let mut g = [0u32; 17];
     for i in 2..=14 {
@@ -155,6 +156,20 @@ struct SavedConfig {
     crosshair_invert: bool,
     #[serde(default)]
     light_mode: bool,
+    #[serde(default)]
+    equipped_cosmetics: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    nametags_show_own: bool,
+    #[serde(default)]
+    nametags_own_mode: u8,
+    #[serde(default = "default_seed")]
+    nametags_own_seed: u32,
+    #[serde(default)]
+    nametags_custom_nick: String,
+    #[serde(default)]
+    nametags_hide_others: bool,
+    #[serde(default)]
+    nametags_randomize_others: bool,
 }
 
 pub(super) struct AstucyState {
@@ -196,6 +211,21 @@ pub(super) struct AstucyState {
     pub crosshair_invert: bool,
     pub crosshair_paint: Option<bool>,
     pub light_mode: bool,
+    pub cosmetics_catalog: Vec<super::astucy_cosmetics::CosmeticEntry>,
+    pub equipped_cosmetics: HashMap<String, String>,
+    pub cosmetics_worn_cache: Option<horizon_cosmetics::Worn>,
+    pub cosmetics_preview_yaw: f32,
+    pub cosmetics_preview_drag: Option<(f32, f32)>,
+    pub emotes_cat: u8,
+    pub emotes_scroll: f32,
+    pub emotes_scroll_target: f32,
+    pub nametags_show_own: bool,
+    pub nametags_own_mode: u8,
+    pub nametags_own_seed: u32,
+    pub nametags_custom_nick: String,
+    pub nametags_hide_others: bool,
+    pub nametags_randomize_others: bool,
+    pub custom_nick_focused: bool,
 }
 
 impl Default for AstucyState {
@@ -245,7 +275,112 @@ impl Default for AstucyState {
             crosshair_invert: true,
             crosshair_paint: None,
             light_mode: false,
+            cosmetics_catalog: Vec::new(),
+            equipped_cosmetics: HashMap::new(),
+            cosmetics_worn_cache: None,
+            cosmetics_preview_yaw: 18.0,
+            cosmetics_preview_drag: None,
+            emotes_cat: 0,
+            emotes_scroll: 0.0,
+            emotes_scroll_target: 0.0,
+            nametags_show_own: true,
+            nametags_own_mode: 0,
+            nametags_own_seed: 1337,
+            nametags_custom_nick: String::new(),
+            nametags_hide_others: false,
+            nametags_randomize_others: false,
+            custom_nick_focused: false,
         }
+    }
+}
+
+impl AstucyState {
+    pub(super) fn ensure_cosmetics_loaded(&mut self) {
+        if self.cosmetics_catalog.is_empty() {
+            self.cosmetics_catalog = super::astucy_cosmetics::load_catalog();
+            self.rebuild_worn_cache();
+        }
+    }
+
+    pub(super) fn rebuild_worn_cache(&mut self) {
+        let items: Vec<std::sync::Arc<horizon_cosmetics::Item>> = self
+            .equipped_cosmetics
+            .values()
+            .filter_map(|id| self.cosmetics_catalog.iter().find(|c| &c.id == id))
+            .map(|c| c.item.clone())
+            .collect();
+        self.cosmetics_worn_cache = if items.is_empty() {
+            None
+        } else {
+            Some(std::sync::Arc::from(items))
+        };
+    }
+
+    pub(super) fn equipped_worn(&self) -> Option<horizon_cosmetics::Worn> {
+        self.cosmetics_worn_cache.clone()
+    }
+
+    pub(super) fn cosmetic_emotes(&self) -> Vec<std::sync::Arc<horizon_cosmetics::Item>> {
+        self.cosmetics_catalog
+            .iter()
+            .filter(|c| c.slot == horizon_cosmetics::Slot::Emote)
+            .map(|c| c.item.clone())
+            .collect()
+    }
+
+    pub(super) fn randomized_nick(seed: u64) -> String {
+        const PREFIXES: [&str; 16] = [
+            "Kairo", "Nyx", "Velvet", "Solar", "Zeph", "Riven", "Astra", "Mizu",
+            "Kitsune", "Draco", "Frost", "Vex", "Sora", "Luna", "Apex", "Nova",
+        ];
+        const SUFFIXES: [&str; 16] = [
+            "Vex", "PvP", "Drift", "Blade", "Fox", "Star", "Core", "Zero",
+            "Wave", "Wolf", "Edge", "Flow", "Cloud", "Rush", "Spark", "GG",
+        ];
+        let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        let p = PREFIXES[(h as usize) % PREFIXES.len()];
+        let s = SUFFIXES[((h >> 8) as usize) % SUFFIXES.len()];
+        let num = ((h >> 16) % 99) as u32;
+        if (h >> 24) & 1 == 0 {
+            format!("{p}{s}{num:02}")
+        } else {
+            format!("{p}_{s}")
+        }
+    }
+
+    pub(super) fn effective_own_nametag(&self, real_name: &str) -> Option<String> {
+        if !self.nametags_show_own {
+            return None;
+        }
+        match self.nametags_own_mode {
+            1 => Some(Self::randomized_nick(u64::from(self.nametags_own_seed))),
+            2 => {
+                let c = self.nametags_custom_nick.trim();
+                if c.is_empty() {
+                    Some(real_name.to_owned())
+                } else {
+                    Some(c.to_owned())
+                }
+            }
+            _ => Some(real_name.to_owned()),
+        }
+    }
+
+    pub(super) fn effective_other_nametag(&self, id: u32, real_name: &str) -> Option<String> {
+        if self.nametags_hide_others {
+            return None;
+        }
+        if self.nametags_randomize_others {
+            let mut h = u64::from(id).wrapping_add(17);
+            for b in real_name.bytes() {
+                h = h.wrapping_mul(31).wrapping_add(u64::from(b));
+            }
+            return Some(Self::randomized_nick(h));
+        }
+        Some(real_name.to_owned())
     }
 }
 
@@ -303,10 +438,11 @@ fn build_default_modules() -> Vec<AstucyMod> {
         AstucyMod::new("watermark", "Watermark", "Client watermark", Info, true, true, [0.500, 0.955]),
         AstucyMod::new("fpsgraph", "FPS Graph", "FPS sparkline", Info, true, true, [0.845, 0.400]),
         AstucyMod::new("realtime", "Real Time", "Local time clock", Info, true, true, [0.845, 0.560]),
+        AstucyMod::new("nametags", "NameTags", "3rd-person own tag, nick hider & custom nick", Visuals, false, true, [0.500, 0.500]),
     ];
 
-    // Preset padrão: Auto Sprint, FPS, Ping, CPS e CIT ativos (+ 1.8.9 Combat apenas no modo 1.8.9)
-    for id in ["sprint", "fps", "ping", "cps", "cit"] {
+    // Preset padrão: Auto Sprint, FPS, Ping, CPS, CIT e NameTags ativos (+ 1.8.9 Combat apenas no modo 1.8.9)
+    for id in ["sprint", "fps", "ping", "cps", "cit", "nametags"] {
         if let Some(m) = list.iter_mut().find(|m| m.id == id) {
             m.enabled = true;
         }
@@ -687,7 +823,15 @@ impl Game<'_> {
             self.pvp.astucy.crosshair_pixels = cfg.crosshair_pixels;
             self.pvp.astucy.crosshair_invert = cfg.crosshair_invert;
             self.pvp.astucy.light_mode = cfg.light_mode;
+            self.pvp.astucy.equipped_cosmetics.clear();
+            self.pvp.astucy.nametags_show_own = cfg.nametags_show_own;
+            self.pvp.astucy.nametags_own_mode = cfg.nametags_own_mode.min(2);
+            self.pvp.astucy.nametags_own_seed = cfg.nametags_own_seed.max(1);
+            self.pvp.astucy.nametags_custom_nick = cfg.nametags_custom_nick;
+            self.pvp.astucy.nametags_hide_others = cfg.nametags_hide_others;
+            self.pvp.astucy.nametags_randomize_others = cfg.nametags_randomize_others;
         }
+        self.pvp.astucy.ensure_cosmetics_loaded();
         if horizon_core::version::is_189_mode() {
             let idx = self.pvp.astucy.active_profile.min(2);
             if let Some(m) = self.pvp.astucy.mods.iter_mut().find(|m| m.id == "combat18") {
@@ -714,6 +858,13 @@ impl Game<'_> {
             crosshair_pixels: self.pvp.astucy.crosshair_pixels,
             crosshair_invert: self.pvp.astucy.crosshair_invert,
             light_mode: self.pvp.astucy.light_mode,
+            equipped_cosmetics: self.pvp.astucy.equipped_cosmetics.clone(),
+            nametags_show_own: self.pvp.astucy.nametags_show_own,
+            nametags_own_mode: self.pvp.astucy.nametags_own_mode,
+            nametags_own_seed: self.pvp.astucy.nametags_own_seed,
+            nametags_custom_nick: self.pvp.astucy.nametags_custom_nick.clone(),
+            nametags_hide_others: self.pvp.astucy.nametags_hide_others,
+            nametags_randomize_others: self.pvp.astucy.nametags_randomize_others,
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = std::fs::write(Self::astucy_config_path(), json);
@@ -1526,7 +1677,8 @@ impl Game<'_> {
             self.pvp.astucy.card_on[i] = if (next - target).abs() < 0.003 { target } else { next };
         }
 
-        let (header_logo, flight_start, grid_wm, tel_logo) = {
+        let (header_logo, flight_start, grid_wm, tel_logo, cosmetics_pv_rect) = {
+            let mut cosmetics_pv_rect: Option<[f32; 4]> = None;
             let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
             let (uw, uh) = (ui.w, ui.h);
             let (mx, my) = ui.cursor;
@@ -1542,9 +1694,14 @@ impl Game<'_> {
             let p_panel = if lm { 0xF8FAFC } else { 0x070A0F };
             let p_side = if lm { 0xE2E8F0 } else { 0x020306 };
             let p_chip = if lm { 0xE2E8F0 } else { 0x10141D };
+            let p_chip_hov = if lm { 0xCBD5E1 } else { 0x1A2230 };
             let p_text = if lm { 0x0F172A } else { 0xFFFFFF };
+            let p_text_soft = if lm { 0x1E293B } else { 0xE2E8F0 };
             let p_muted = if lm { 0x475569 } else { 0x8A94A6 };
             let p_border = if lm { 0x0F172A } else { 0xFFFFFF };
+            let p_tel = if lm { 0xFFFFFF } else { 0x070A0F };
+            let p_accent = if lm { 0x16A34A } else { 0x22C55E };
+            let p_accent_text = if lm { 0x15803D } else { 0x4ADE80 };
 
             // Main glass panel
             ui.rounded(px - 4.0, py + 3.0, pw + 8.0, ph + 8.0, 16.0, hex(0x000000, (52.0 * open_ease) as u8));
@@ -1558,8 +1715,8 @@ impl Game<'_> {
             // Spaced "ASTUCY" wordmark next to the spinning/traveling official logo
             ui.text(Face::SemiBold, 15.5, px + 38.0, py + 11.0, hex(p_text, 255), "A S T U C Y");
 
-            // Header Tabs: MODULES | MODS | SETTINGS with smooth sliding emerald underline
-            let tabs = [("MODULES", 74.0_f32), ("MODS", 54.0), ("SETTINGS", 72.0)];
+            // Header Tabs: MODULES | DANCES | MODS | SETTINGS
+            let tabs = [("MODULES", 72.0_f32), ("DANCES", 64.0), ("MODS", 52.0), ("SETTINGS", 70.0)];
             let mut tx = px + side_w + 16.0;
             let mut target_tab_x = tx;
             let mut target_tab_w = 74.0_f32;
@@ -1626,25 +1783,25 @@ impl Game<'_> {
             // ---- Left Sidebar (`drawSidebar`, `RShiftScreen.java:1630-1700`) ----
             let sy0 = py + top_h + 26.0;
             let bw_prof = side_w - 22.0;
-            ui.text(Face::Medium, 10.5, px + 14.0, sy0 - 17.0, hex(0x64748B, 255), "PROFILES");
+            ui.text(Face::Medium, 10.5, px + 14.0, sy0 - 17.0, hex(p_muted, 255), "PROFILES");
             let target_prof_y = sy0 + self.pvp.astucy.active_profile.min(2) as f32 * 26.0;
             let anim_prof_y = self.pvp.astucy.anim("prof_y", target_prof_y, 20.0, dt);
-            ui.rounded(px + 11.0, anim_prof_y, bw_prof, 22.0, 6.0, hex(0x151C27, 255));
-            ui.rounded(px + 13.5, anim_prof_y + 5.0, 2.5, 12.0, 1.2, hex(0x22C55E, 255));
+            ui.rounded(px + 11.0, anim_prof_y, bw_prof, 22.0, 6.0, hex(if lm { 0xFFFFFF } else { 0x151C27 }, 255));
+            ui.rounded(px + 13.5, anim_prof_y + 5.0, 2.5, 12.0, 1.2, hex(p_accent, 255));
 
             for i in 0..3 {
                 let ry = sy0 + i as f32 * 26.0;
                 let current = self.pvp.astucy.active_profile == i;
                 let hov = mx >= px + 11.0 && mx < px + 11.0 + bw_prof && my >= ry && my < ry + 22.0;
                 if hov && !current {
-                    ui.rounded(px + 11.0, ry, bw_prof, 22.0, 6.0, hex(0xFFFFFF, 20));
+                    ui.rounded(px + 11.0, ry, bw_prof, 22.0, 6.0, hex(p_border, 20));
                 }
                 ui.text(
                     if current { Face::SemiBold } else { Face::Medium },
                     12.0,
                     px + 21.0,
                     ry + 2.5,
-                    if current { hex(0xFFFFFF, 255) } else if hov { hex(0xE2E8F0, 255) } else { hex(0x8A94A6, 255) },
+                    if current { hex(p_text, 255) } else if hov { hex(p_text_soft, 255) } else { hex(p_muted, 255) },
                     &format!("Profile {}", i + 1),
                 );
             }
@@ -1661,20 +1818,20 @@ impl Game<'_> {
                 25.0,
                 6.5,
                 if just_saved {
-                    hex(0x22C55E, 52)
+                    hex(p_accent, 52)
                 } else if sh {
-                    hex(0x1A2230, 255)
+                    hex(p_chip_hov, 255)
                 } else {
-                    hex(0x121721, 255)
+                    hex(p_chip, 255)
                 },
             );
-            ui.border(px + 11.0, by_prof, bw_prof, 25.0, 6.5, if just_saved { hex(0x22C55E, 150) } else { hex(0xFFFFFF, 24) });
+            ui.border(px + 11.0, by_prof, bw_prof, 25.0, 6.5, if just_saved { hex(p_accent, 150) } else { hex(p_border, 24) });
             ui.text_centered(
                 Face::Medium,
                 11.5,
                 px + 11.0 + bw_prof * 0.5,
                 by_prof + 4.0,
-                if just_saved { hex(0x4ADE80, 255) } else if sh { hex(0xFFFFFF, 255) } else { hex(0xCBD5E1, 255) },
+                if just_saved { hex(p_accent_text, 255) } else if sh { hex(p_text, 255) } else { hex(p_text_soft, 255) },
                 if just_saved { "SAVED ✓" } else { "SAVE PROFILE" },
             );
 
@@ -1699,12 +1856,12 @@ impl Game<'_> {
 
             // Bottom sidebar telemetry card (`RShiftScreen.java:1681-1699`)
             let ty_tel = py + ph - 50.0;
-            ui.rounded(px + 11.0, ty_tel, bw_prof, 38.0, 7.0, hex(0x070A0F, 255));
-            ui.border(px + 11.0, ty_tel, bw_prof, 38.0, 7.0, hex(0xFFFFFF, 20));
+            ui.rounded(px + 11.0, ty_tel, bw_prof, 38.0, 7.0, hex(p_tel, 255));
+            ui.border(px + 11.0, ty_tel, bw_prof, 38.0, 7.0, hex(p_border, 22));
             let pulse_a = (180.0 + 75.0 * (now_secs * 3.2).sin()).round() as u8;
-            ui.rounded(px + 18.0, ty_tel + 9.0, 6.0, 6.0, 3.0, hex(0x22C55E, pulse_a));
-            ui.text(Face::Medium, 11.5, px + 28.0, ty_tel + 4.0, hex(0xE2E8F0, 255), &format!("{active_count} active"));
-            ui.text(Face::Regular, 10.5, px + 18.0, ty_tel + 20.0, hex(0x64748B, 255), &format!("{fps_num} FPS  ·  v0.1"));
+            ui.rounded(px + 18.0, ty_tel + 9.0, 6.0, 6.0, 3.0, hex(p_accent, pulse_a));
+            ui.text(Face::Medium, 11.5, px + 28.0, ty_tel + 4.0, hex(p_text_soft, 255), &format!("{active_count} active"));
+            ui.text(Face::Regular, 10.5, px + 18.0, ty_tel + 20.0, hex(p_muted, 255), &format!("{fps_num} FPS  ·  v0.2"));
             let tel_logo = (
                 (px + 11.0 + bw_prof - 14.0) * k_to_gui,
                 (ty_tel + 12.5) * k_to_gui,
@@ -1718,16 +1875,144 @@ impl Game<'_> {
             let ch = ph - top_h - 22.0;
 
             if self.pvp.astucy.tab == 1 {
+                // DEDICATED DANCES & EMOTES MENU
+                self.pvp.astucy.ensure_cosmetics_loaded();
+                let pv_w = 198.0_f32;
+                let left_w = (cw - pv_w - 10.0).max(260.0);
+
+                ui.text(Face::SemiBold, 11.5, cx + 6.0, cy, hex(p_accent_text, 255), "DANCES & EMOTES");
+                ui.text(Face::Regular, 10.5, cx + 132.0, cy + 0.5, hex(p_muted, 230), "Emote Wheel: [B]");
+
+                // Filter pills: ALL | DANCES | EMOTES
+                let e_cats = ["ALL", "DANCES (LOOP)", "EMOTES"];
+                let mut fcx = cx + 4.0;
+                let fcy = cy + 23.0;
+                for (ci, &clbl) in e_cats.iter().enumerate() {
+                    let bw = ui.measure(Face::Medium, 10.0, clbl) + 14.0;
+                    let active = self.pvp.astucy.emotes_cat == ci as u8;
+                    let hov = mx >= fcx && mx < fcx + bw && my >= fcy && my < fcy + 20.0;
+                    let fill = if active { hex(p_accent, 48) } else if hov { hex(p_border, 24) } else { hex(p_border, 10) };
+                    ui.rounded(fcx, fcy, bw, 20.0, 5.5, fill);
+                    if active {
+                        ui.border(fcx, fcy, bw, 20.0, 5.5, hex(p_accent, 140));
+                    }
+                    ui.text_centered(Face::Medium, 10.0, fcx + bw * 0.5, fcy + 3.0, if active { hex(p_accent_text, 255) } else { hex(p_muted, 240) }, clbl);
+                    fcx += bw + 5.0;
+                }
+
+                // Right 3D Skin Preview Card
+                let pv_x = cx + cw - pv_w;
+                let pv_y = cy;
+                let pv_h = ch - 18.0;
+                ui.rounded(pv_x, pv_y, pv_w, pv_h, 10.0, hex(if lm { 0xE2E8F0 } else { 0x05070C }, if lm { 195 } else { 220 }));
+                ui.border(pv_x, pv_y, pv_w, pv_h, 10.0, hex(p_border, if lm { 42 } else { 26 }));
+                ui.text(Face::SemiBold, 10.0, pv_x + 12.0, pv_y + 8.0, hex(p_muted, 235), "3D SKIN PREVIEW");
+                let playing_emote_id = self.emote_playing().map(str::to_string);
+                if playing_emote_id.is_some() {
+                    let st_x = pv_x + pv_w - 46.0;
+                    let st_y = pv_y + 6.0;
+                    let hov_st = mx >= st_x && mx < st_x + 38.0 && my >= st_y && my < st_y + 18.0;
+                    ui.rounded(st_x, st_y, 38.0, 18.0, 5.0, hex(0xEF4444, if hov_st { 220 } else { 150 }));
+                    ui.text_centered(Face::SemiBold, 8.5, st_x + 19.0, st_y + 2.5, hex(0xFFFFFF, 255), "STOP");
+                }
+                ui.text_centered(Face::Regular, 9.5, pv_x + pv_w * 0.5, pv_y + pv_h - 18.0, hex(p_muted, 200), "CLICK CARD TO PREVIEW");
+                cosmetics_pv_rect = Some([
+                    pv_x * k_to_gui,
+                    (pv_y + 24.0) * k_to_gui,
+                    (pv_x + pv_w) * k_to_gui,
+                    (pv_y + pv_h - 24.0) * k_to_gui,
+                ]);
+
+                let ecat = self.pvp.astucy.emotes_cat;
+                let filtered: Vec<_> = self
+                    .pvp
+                    .astucy
+                    .cosmetics_catalog
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.slot == horizon_cosmetics::Slot::Emote)
+                    .filter(|(_, c)| {
+                        let looping = c.item.emote.as_ref().is_some_and(|e| e.looping);
+                        match ecat {
+                            1 => looping,
+                            2 => !looping,
+                            _ => true,
+                        }
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                let list_y = cy + 50.0;
+                let list_h = (ch - 70.0).max(100.0);
+                let card_h = 56.0_f32;
+                let gap = 7.0_f32;
+                let card_w = (left_w - gap - 8.0) * 0.5;
+                let rows_n = filtered.len().div_ceil(2);
+                let total_h = rows_n as f32 * (card_h + gap);
+                let max_scroll = (total_h - list_h).max(0.0);
+                self.pvp.astucy.emotes_scroll_target =
+                    self.pvp.astucy.emotes_scroll_target.clamp(0.0, max_scroll);
+                let sc_k = 1.0 - (-dt * 18.0).exp();
+                self.pvp.astucy.emotes_scroll +=
+                    (self.pvp.astucy.emotes_scroll_target - self.pvp.astucy.emotes_scroll) * sc_k;
+                if (self.pvp.astucy.emotes_scroll - self.pvp.astucy.emotes_scroll_target).abs() < 0.2 {
+                    self.pvp.astucy.emotes_scroll = self.pvp.astucy.emotes_scroll_target;
+                }
+                let scroll_y = self.pvp.astucy.emotes_scroll;
+
+                for (pos, &cat_idx) in filtered.iter().enumerate() {
+                    let c = &self.pvp.astucy.cosmetics_catalog[cat_idx];
+                    let row = pos / 2;
+                    let col = pos % 2;
+                    let rx = cx + col as f32 * (card_w + gap);
+                    let ry = list_y + row as f32 * (card_h + gap) - scroll_y;
+                    if ry < list_y || ry + card_h > list_y + list_h {
+                        continue;
+                    }
+                    let looping = c.item.emote.as_ref().is_some_and(|e| e.looping);
+                    let is_playing = playing_emote_id.as_deref() == Some(c.id.as_str());
+                    let hov = mx >= rx && mx < rx + card_w && my >= ry && my < ry + card_h
+                        && my >= list_y && my < list_y + list_h;
+                    ui.rounded(rx, ry, card_w, card_h, 8.0, if is_playing { hex(c.accent_rgb, 36) } else if hov { hex(p_chip_hov, 240) } else { hex(p_chip, 200) });
+                    ui.border(rx, ry, card_w, card_h, 8.0, if is_playing { hex(c.accent_rgb, 210) } else if hov { hex(c.accent_rgb, 160) } else { hex(p_border, if lm { 34 } else { 22 }) });
+
+                    ui.rounded(rx + 7.0, ry + 9.0, 5.0, card_h - 18.0, 2.5, hex(c.accent_rgb, 245));
+                    ui.text(Face::SemiBold, 12.0, rx + 18.0, ry + 8.0, hex(p_text, 255), &c.name);
+                    let kind_lbl = if is_playing { "PLAYING" } else if looping { "DANCE" } else { "EMOTE" };
+                    let kw = ui.measure(Face::Medium, 8.5, kind_lbl) + 8.0;
+                    ui.rounded(rx + 18.0, ry + 28.0, kw, 13.0, 3.5, hex(c.accent_rgb, if is_playing { 90 } else { 42 }));
+                    ui.text_centered(Face::Medium, 8.0, rx + 18.0 + kw * 0.5, ry + 29.0, hex(c.accent_rgb, 255), kind_lbl);
+                    ui.text(Face::Regular, 9.5, rx + 18.0 + kw + 5.0, ry + 27.5, hex(p_muted, 230), &c.desc);
+
+                    let pill_x = rx + card_w - 48.0;
+                    let pill_y = ry + 8.0;
+                    let hov_pill = hov && mx >= pill_x && mx < pill_x + 40.0 && my >= pill_y && my < pill_y + 17.0;
+                    ui.rounded(pill_x, pill_y, 40.0, 17.0, 4.5, hex(c.accent_rgb, if hov_pill { 235 } else if hov { 150 } else { 70 }));
+                    ui.text_centered(Face::SemiBold, 9.0, pill_x + 20.0, pill_y + 2.5, hex(if hov_pill { 0x090D16 } else { p_text }, 255), "PLAY");
+                }
+
+                if max_scroll > 1.0 {
+                    let sb_h = (list_h * (list_h / total_h)).clamp(22.0, list_h);
+                    let sb_y = list_y + (scroll_y / max_scroll) * (list_h - sb_h);
+                    ui.rounded(cx + left_w - 4.0, list_y, 3.0, list_h, 1.5, hex(p_border, 16));
+                    ui.rounded(cx + left_w - 4.0, sb_y, 3.0, sb_h, 1.5, hex(p_accent, 190));
+                }
+                ui.text(Face::Regular, 9.5, cx + 4.0, cy + ch - 13.0, hex(p_muted, 215), "Click any emote/dance to perform immediately · Hold [B] for Emote Wheel");
+            } else if self.pvp.astucy.tab == 2 {
                 // MODS tab (`RShiftScreen.java:2154-2178`)
-                let mc_ver = horizon_core::version::astucy_mc_version();
+                let mc_ver = if horizon_core::version::is_189_mode() {
+                    "1.8.9 (Beta)"
+                } else {
+                    horizon_core::version::astucy_mc_version()
+                };
                 let loaded_mods = [
-                    ("Astucy Client", "0.1.0"),
-                    ("Horizon Rust Engine", mc_ver),
+                    ("Astucy Client", "0.2.0"),
+                    ("Horizon Engine", mc_ver),
                     ("wgpu Renderer (Sodium-class)", mc_ver),
                     ("WGSL Shader Pipeline (Iris-class)", mc_ver),
                     ("CIT Resewn (OptiFine CIT Engine)", mc_ver),
-                    ("Astucy Menu Glass & Blur FX", "0.1.0"),
-                    ("Astucy Native PvP Telemetry", "0.1.0"),
+                    ("Astucy Menu Glass & Blur FX", "0.2.0"),
+                    ("Astucy Native PvP Telemetry", "0.2.0"),
                 ];
                 for (i, &(mname, mver)) in loaded_mods.iter().enumerate() {
                     let delay = i as f32 * 24.0;
@@ -1735,23 +2020,28 @@ impl Game<'_> {
                     let re = 1.0 - (1.0 - rt).powi(3);
                     let ry = cy + i as f32 * 32.0 + (1.0 - re) * 10.0;
                     let hov = mx >= cx && mx < cx + cw && my >= ry && my < ry + 26.0;
-                    ui.rounded(cx, ry, cw, 26.0, 7.0, if hov { hex(0xFFFFFF, (32.0 * re) as u8) } else { hex(0xFFFFFF, (14.0 * re) as u8) });
+                    ui.rounded(cx, ry, cw, 26.0, 7.0, if hov { hex(p_border, (30.0 * re) as u8) } else { hex(p_border, (14.0 * re) as u8) });
                     if hov {
-                        ui.rounded(cx + 2.0, ry + 5.0, 2.5, 16.0, 1.2, hex(0x22C55E, 255));
+                        ui.rounded(cx + 2.0, ry + 5.0, 2.5, 16.0, 1.2, hex(p_accent, 255));
                     }
-                    ui.text(Face::Medium, 12.5, cx + 12.0, ry + 4.0, hex(0xFFFFFF, (255.0 * re) as u8), mname);
+                    ui.text(Face::Medium, 12.5, cx + 12.0, ry + 4.0, hex(p_text, (255.0 * re) as u8), mname);
                     let vw = ui.measure(Face::Regular, 11.5, mver);
-                    ui.text(Face::Regular, 11.5, cx + cw - vw - 12.0, ry + 4.5, hex(0x6FE3A2, (235.0 * re) as u8), mver);
+                    ui.text(Face::Regular, 11.5, cx + cw - vw - 12.0, ry + 4.5, hex(p_accent_text, (235.0 * re) as u8), mver);
                 }
-                ui.text(Face::Regular, 11.0, cx + 8.0, cy + ch - 18.0, hex(0x8A94A6, 200), "7 mods loaded natively in Rust");
-            } else if self.pvp.astucy.tab == 2 {
+                ui.text(Face::Regular, 11.0, cx + 8.0, cy + ch - 18.0, hex(p_muted, 210), &format!("7 modules · {mc_ver}"));
+            } else if self.pvp.astucy.tab == 3 {
                 // SETTINGS tab (`ClientSettingsScreen.java`)
-                ui.text(Face::SemiBold, 11.5, cx + 6.0, cy, hex(0x6FE3A2, 255), "CLIENT & ENGINE SETTINGS");
+                ui.text(Face::SemiBold, 11.5, cx + 6.0, cy, hex(p_accent_text, 255), "CLIENT & ENGINE SETTINGS");
+                let video_tip = if horizon_core::version::is_189_mode() {
+                    "FOV, Render Distance, Shaders, 1.8 Combat"
+                } else {
+                    "FOV, Render Distance, Shaders, Quality"
+                };
                 let rows = [
                     ("Edit HUD Layout", "Move, scale and restyle every chip", "EDIT HUD"),
-                    ("Horizon PvP & Video Settings", "FOV, Render Distance, Shaders, 1.8 Combat", "OPEN"),
+                    ("Horizon PvP & Video Settings", video_tip, "OPEN"),
                     ("Reset HUD Positions", "Restore factory layout for active profile", "RESET"),
-                    ("Restore Default PvP Preset", "Enable the 16 default Astucy modules", "APPLY"),
+                    ("Restore Default Preset", "Enable the default Astucy modules", "APPLY"),
                 ];
                 for (i, &(lbl, tip, btn)) in rows.iter().enumerate() {
                     let delay = i as f32 * 28.0;
@@ -1760,24 +2050,24 @@ impl Game<'_> {
                     let ry = cy + 24.0 + i as f32 * 40.0 + (1.0 - re) * 10.0;
                     let hov = mx >= cx && mx < cx + cw && my >= ry && my < ry + 34.0;
                     if hov {
-                        ui.rounded(cx, ry, cw, 34.0, 7.0, hex(0xFFFFFF, 22));
-                        ui.rounded(cx + 2.0, ry + 6.0, 2.5, 22.0, 1.2, hex(0x38C975, 255));
+                        ui.rounded(cx, ry, cw, 34.0, 7.0, hex(p_border, 20));
+                        ui.rounded(cx + 2.0, ry + 6.0, 2.5, 22.0, 1.2, hex(p_accent, 255));
                     }
-                    ui.text(Face::Medium, 13.0, cx + 14.0, ry + 3.0, hex(0xFFFFFF, (255.0 * re) as u8), lbl);
-                    ui.text(Face::Regular, 11.0, cx + 14.0, ry + 18.0, hex(0x8A94A6, (220.0 * re) as u8), tip);
+                    ui.text(Face::Medium, 13.0, cx + 14.0, ry + 3.0, hex(p_text, (255.0 * re) as u8), lbl);
+                    ui.text(Face::Regular, 11.0, cx + 14.0, ry + 18.0, hex(p_muted, (220.0 * re) as u8), tip);
                     let bx = cx + cw - 122.0;
-                    ui.rounded(bx, ry + 5.0, 112.0, 24.0, 6.5, if hov { hex(0x38C975, 58) } else { hex(0xFFFFFF, 24) });
-                    ui.border(bx, ry + 5.0, 112.0, 24.0, 6.5, if hov { hex(0x38C975, 155) } else { hex(0xFFFFFF, 34) });
-                    ui.text_centered(Face::Medium, 11.5, bx + 56.0, ry + 8.5, hex(0xFFFFFF, 255), btn);
+                    ui.rounded(bx, ry + 5.0, 112.0, 24.0, 6.5, if hov { hex(p_accent, 52) } else { hex(p_border, 22) });
+                    ui.border(bx, ry + 5.0, 112.0, 24.0, 6.5, if hov { hex(p_accent, 155) } else { hex(p_border, 34) });
+                    ui.text_centered(Face::Medium, 11.5, bx + 56.0, ry + 8.5, hex(p_text, 255), btn);
                 }
             } else if let Some(edit_idx) = self.pvp.astucy.editing_mod
                 && let Some(em) = self.pvp.astucy.mods.get(edit_idx).cloned()
             {
                 // Full Module Options View (`RShiftScreen.java:1894-2034`)
-                ui.rounded(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 10.0, hex(0x000000, 60));
-                draw_skin_icon(&mut ui, em.id, cx + 4.0, cy + 2.0, 20.0, hex(0x4ADE80, 255));
-                ui.text(Face::SemiBold, 14.0, cx + 30.0, cy - 1.0, hex(0xFFFFFF, 255), em.name);
-                ui.text(Face::Regular, 11.5, cx + 30.0, cy + 16.0, hex(0x8A94A6, 255), em.desc);
+                ui.rounded(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 10.0, hex(if lm { 0xFFFFFF } else { 0x000000 }, if lm { 145 } else { 60 }));
+                draw_skin_icon(&mut ui, em.id, cx + 4.0, cy + 2.0, 20.0, hex(p_accent_text, 255));
+                ui.text(Face::SemiBold, 14.0, cx + 30.0, cy - 1.0, hex(p_text, 255), em.name);
+                ui.text(Face::Regular, 11.5, cx + 30.0, cy + 16.0, hex(p_muted, 255), em.desc);
 
                 // Live HUD chip preview at top-right (`RShiftScreen.java:1909-1913`)
                 if em.has_hud {
@@ -1791,7 +2081,79 @@ impl Game<'_> {
                     ui.text(Face::Medium, 13.0, px_chip + 9.0, cy + 5.5, hex(em.fg_rgb, 255), &sample);
                 }
 
-                if em.id == "crosshair" {
+                if em.id == "nametags" {
+                    let sx = cx + (cw * 0.44).round();
+                    let row_y0 = cy + 42.0;
+                    let row_h = 34.0;
+                    // 0: Show Own NameTag (3rd Person)
+                    let r0 = row_y0;
+                    ui.text(Face::Medium, 12.0, cx + 6.0, r0 + 5.0, hex(p_text, 255), "Show Own NameTag (3rd Person)");
+                    let st_own = if self.pvp.astucy.nametags_show_own { "ON" } else { "OFF" };
+                    ui.rounded(sx, r0 + 2.0, 72.0, 22.0, 6.0, hex(if self.pvp.astucy.nametags_show_own { p_accent } else { p_chip }, 215));
+                    ui.text_centered(Face::SemiBold, 11.0, sx + 36.0, r0 + 5.0, hex(if self.pvp.astucy.nametags_show_own { 0x061009 } else { p_text }, 255), st_own);
+
+                    // 1: Own Nick Mode (NORMAL | RANDOM | CUSTOM)
+                    let r1 = row_y0 + row_h;
+                    ui.text(Face::Medium, 12.0, cx + 6.0, r1 + 5.0, hex(p_text, 255), "Own Nick Mode");
+                    let modes = ["NORMAL", "RANDOM", "CUSTOM"];
+                    let mut mx_m = sx;
+                    for (mi, &mlbl) in modes.iter().enumerate() {
+                        let mw = 68.0_f32;
+                        let act = self.pvp.astucy.nametags_own_mode == mi as u8;
+                        ui.rounded(mx_m, r1 + 2.0, mw, 22.0, 6.0, hex(if act { p_accent } else { p_chip }, if act { 215 } else { 190 }));
+                        ui.text_centered(Face::SemiBold, 10.0, mx_m + mw * 0.5, r1 + 6.0, hex(if act { 0x061009 } else { p_text }, 255), mlbl);
+                        mx_m += mw + 6.0;
+                    }
+                    if self.pvp.astucy.nametags_own_mode == 1 {
+                        ui.rounded(mx_m, r1 + 2.0, 64.0, 22.0, 6.0, hex(p_border, 28));
+                        ui.text_centered(Face::SemiBold, 10.0, mx_m + 32.0, r1 + 6.0, hex(p_accent_text, 255), "REROLL");
+                    }
+
+                    // 2: Custom Nick Input Box
+                    let r2 = row_y0 + row_h * 2.0;
+                    ui.text(Face::Medium, 12.0, cx + 6.0, r2 + 5.0, hex(p_text, 255), "Custom Nick");
+                    let focused = self.pvp.astucy.custom_nick_focused;
+                    ui.rounded(sx, r2 + 1.0, 216.0, 24.0, 6.0, hex(p_chip, 235));
+                    ui.border(sx, r2 + 1.0, 216.0, 24.0, 6.0, hex(if focused { p_accent } else { p_border }, if focused { 200 } else { 42 }));
+                    let disp_nick = if self.pvp.astucy.nametags_custom_nick.is_empty() && !focused {
+                        "Click to type custom nick...".to_string()
+                    } else if focused {
+                        format!("{}|", self.pvp.astucy.nametags_custom_nick)
+                    } else {
+                        self.pvp.astucy.nametags_custom_nick.clone()
+                    };
+                    let nick_col = if self.pvp.astucy.nametags_custom_nick.is_empty() && !focused { p_muted } else { p_text };
+                    ui.text(Face::Regular, 11.5, sx + 8.0, r2 + 5.5, hex(nick_col, 255), &disp_nick);
+
+                    // 3: Hide Other Players' Nicks
+                    let r3 = row_y0 + row_h * 3.0;
+                    ui.text(Face::Medium, 12.0, cx + 6.0, r3 + 5.0, hex(p_text, 255), "Hide Other Players' Nicks");
+                    let st_hide = if self.pvp.astucy.nametags_hide_others { "ON" } else { "OFF" };
+                    ui.rounded(sx, r3 + 2.0, 72.0, 22.0, 6.0, hex(if self.pvp.astucy.nametags_hide_others { p_accent } else { p_chip }, 215));
+                    ui.text_centered(Face::SemiBold, 11.0, sx + 36.0, r3 + 5.0, hex(if self.pvp.astucy.nametags_hide_others { 0x061009 } else { p_text }, 255), st_hide);
+
+                    // 4: Randomize Other Players' Nicks
+                    let r4 = row_y0 + row_h * 4.0;
+                    ui.text(Face::Medium, 12.0, cx + 6.0, r4 + 5.0, hex(p_text, 255), "Randomize Other Players' Nicks");
+                    let st_rand = if self.pvp.astucy.nametags_randomize_others { "ON" } else { "OFF" };
+                    ui.rounded(sx, r4 + 2.0, 72.0, 22.0, 6.0, hex(if self.pvp.astucy.nametags_randomize_others { p_accent } else { p_chip }, 215));
+                    ui.text_centered(Face::SemiBold, 11.0, sx + 36.0, r4 + 5.0, hex(if self.pvp.astucy.nametags_randomize_others { 0x061009 } else { p_text }, 255), st_rand);
+
+                    // Preview summary
+                    let preview_own = self
+                        .pvp
+                        .astucy
+                        .effective_own_nametag(&self.own_profile_name())
+                        .unwrap_or_else(|| "<Hidden>".to_string());
+                    ui.text(
+                        Face::Regular,
+                        11.0,
+                        cx + 6.0,
+                        row_y0 + row_h * 5.2,
+                        hex(p_muted, 235),
+                        &format!("Own Tag Preview: {preview_own}"),
+                    );
+                } else if em.id == "crosshair" {
                     // Dedicated 17x17 Pixel Crosshair Painter
                     let cell = 11.0_f32;
                     let grid_px = 17.0 * cell;
@@ -1856,39 +2218,39 @@ impl Game<'_> {
                     }
 
                     // Presets
-                    ui.text(Face::Medium, 11.5, rx, prev_y + 70.0, hex(0x94A3B8, 255), "PRESETS");
+                    ui.text(Face::Medium, 11.5, rx, prev_y + 70.0, hex(p_muted, 255), "PRESETS");
                     let presets = ["Cross", "Dot", "Gap", "X", "Clear"];
                     let pr_w = ((rw - 16.0) / 5.0).floor();
                     for (pi, &pname) in presets.iter().enumerate() {
                         let bx_p = rx + pi as f32 * (pr_w + 4.0);
                         let by_p = prev_y + 88.0;
                         let phov = mx >= bx_p && mx < bx_p + pr_w && my >= by_p && my < by_p + 22.0;
-                        ui.rounded(bx_p, by_p, pr_w, 22.0, 5.5, hex(0xFFFFFF, if phov { 44 } else { 22 }));
-                        ui.text_centered(Face::Medium, 10.5, bx_p + pr_w * 0.5, by_p + 4.0, hex(0xFFFFFF, 255), pname);
+                        ui.rounded(bx_p, by_p, pr_w, 22.0, 5.5, hex(p_border, if phov { 40 } else { 20 }));
+                        ui.text_centered(Face::Medium, 10.5, bx_p + pr_w * 0.5, by_p + 4.0, hex(p_text, 255), pname);
                     }
 
                     // Invert & Outline toggles
                     let inv_y = prev_y + 122.0;
                     let inv_t = self.pvp.astucy.anim("ch_inv", if self.pvp.astucy.crosshair_invert { 1.0 } else { 0.0 }, 20.0, dt);
                     let inv_hov = mx >= rx && mx < rx + rw && my >= inv_y && my < inv_y + 24.0;
-                    ui.text(Face::Medium, 12.0, rx, inv_y + 3.0, hex(0xE2E8F0, 240), "Invert Color");
+                    ui.text(Face::Medium, 12.0, rx, inv_y + 3.0, hex(p_text_soft, 245), "Invert Color");
                     draw_toggle(&mut ui, rx + rw - 40.0, inv_y + 3.0, 38.0, 18.0, inv_t, inv_hov);
 
                     let out_y = inv_y + 30.0;
                     let out_t = self.pvp.astucy.anim("ch_out", if em.shadow { 1.0 } else { 0.0 }, 20.0, dt);
                     let out_hov = mx >= rx && mx < rx + rw && my >= out_y && my < out_y + 24.0;
-                    ui.text(Face::Medium, 12.0, rx, out_y + 3.0, hex(0xE2E8F0, 240), "Outline");
+                    ui.text(Face::Medium, 12.0, rx, out_y + 3.0, hex(p_text_soft, 245), "Outline");
                     draw_toggle(&mut ui, rx + rw - 40.0, out_y + 3.0, 38.0, 18.0, out_t, out_hov);
 
                     // Color Swatches
                     let sw_y = out_y + 34.0;
-                    ui.text(Face::Medium, 11.5, rx, sw_y, hex(0x94A3B8, 255), "COLOR");
+                    ui.text(Face::Medium, 11.5, rx, sw_y, hex(p_muted, 255), "COLOR");
                     for (si, &scol) in SWATCHES.iter().enumerate() {
                         let wx = rx + si as f32 * 20.0;
                         let wy = sw_y + 18.0;
                         ui.rounded(wx, wy, 15.0, 15.0, 4.0, hex(scol, 255));
                         if !self.pvp.astucy.crosshair_invert && em.fg_rgb == scol {
-                            ui.border(wx - 1.5, wy - 1.5, 18.0, 18.0, 5.0, hex(0xFFFFFF, 255));
+                            ui.border(wx - 1.5, wy - 1.5, 18.0, 18.0, 5.0, hex(p_text, 255));
                         }
                     }
                 } else {
@@ -1921,26 +2283,26 @@ impl Game<'_> {
                     let ry = row_y0 + ri as f32 * row_h;
                     let rhov = mx >= cx && mx < cx + cw && my >= ry - 2.0 && my < ry + row_h - 2.0;
                     if rhov {
-                        ui.rounded(cx - 2.0, ry - 2.0, cw + 4.0, row_h - 2.0, 6.0, hex(0xFFFFFF, 20));
-                        ui.rounded(cx - 2.0, ry + 2.0, 2.5, row_h - 8.0, 1.2, hex(0x6FE3A2, 255));
+                        ui.rounded(cx - 2.0, ry - 2.0, cw + 4.0, row_h - 2.0, 6.0, hex(p_border, 18));
+                        ui.rounded(cx - 2.0, ry + 2.0, 2.5, row_h - 8.0, 1.2, hex(p_accent, 255));
                     }
-                    ui.text(Face::Medium, 12.0, cx + 8.0, ry + 2.5, if rhov { hex(0xFFFFFF, 255) } else { hex(0xE2E8F0, 220) }, rlbl);
+                    ui.text(Face::Medium, 12.0, cx + 8.0, ry + 2.5, if rhov { hex(p_text, 255) } else { hex(p_text_soft, 225) }, rlbl);
                     match ri {
                         0 => {
                             draw_slider(&mut ui, sx, ry + 4.0, sw_sl, (em.scale - 0.6) / 1.4, rhov);
-                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(0xFFFFFF, 255), &format!("{:.2}x", em.scale));
+                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(p_text, 255), &format!("{:.2}x", em.scale));
                         }
                         1 => draw_toggle(&mut ui, sx, ry + 2.5, 38.0, 18.0, bg_on_t, rhov),
                         2 => {
                             draw_slider(&mut ui, sx, ry + 4.0, sw_sl, em.bg_opacity, rhov);
-                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(0xFFFFFF, 255), &format!("{:.0}%", em.bg_opacity * 100.0));
+                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(p_text, 255), &format!("{:.0}%", em.bg_opacity * 100.0));
                         }
                         3 => {
                             for (si, &scol) in SWATCHES.iter().enumerate() {
                                 let wx = sx + si as f32 * 18.0;
                                 ui.rounded(wx, ry + 3.0, 14.0, 14.0, 4.0, hex(scol, 255));
                                 if em.bg_rgb == scol {
-                                    ui.border(wx - 1.5, ry + 1.5, 17.0, 17.0, 5.0, hex(0xFFFFFF, 255));
+                                    ui.border(wx - 1.5, ry + 1.5, 17.0, 17.0, 5.0, hex(p_text, 255));
                                 }
                             }
                         }
@@ -1949,7 +2311,7 @@ impl Game<'_> {
                                 let wx = sx + si as f32 * 18.0;
                                 ui.rounded(wx, ry + 3.0, 14.0, 14.0, 4.0, hex(scol, 255));
                                 if em.fg_rgb == scol {
-                                    ui.border(wx - 1.5, ry + 1.5, 17.0, 17.0, 5.0, hex(0xFFFFFF, 255));
+                                    ui.border(wx - 1.5, ry + 1.5, 17.0, 17.0, 5.0, hex(p_text, 255));
                                 }
                             }
                         }
@@ -1961,7 +2323,7 @@ impl Game<'_> {
                         }
                         _ => {
                             draw_slider(&mut ui, sx, ry + 4.0, sw_sl, em.level, rhov);
-                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(0xFFFFFF, 255), &format!("{:.0}%", em.level * 100.0));
+                            ui.text(Face::Medium, 11.5, sx + sw_sl + 12.0, ry + 2.5, hex(p_text, 255), &format!("{:.0}%", em.level * 100.0));
                         }
                     }
                 }
@@ -1970,10 +2332,10 @@ impl Game<'_> {
                 let by_opt = cy + ch - 26.0;
                 let h_rst = mx >= cx && mx < cx + 138.0 && my >= by_opt && my < by_opt + 23.0;
                 let h_bck = mx >= cx + 148.0 && mx < cx + 286.0 && my >= by_opt && my < by_opt + 23.0;
-                ui.rounded(cx, by_opt, 138.0, 23.0, 6.0, hex(0xFFFFFF, if h_rst { 56 } else { 32 }));
-                ui.text_centered(Face::Medium, 11.5, cx + 69.0, by_opt + 3.5, hex(0xFFFFFF, 255), "RESET STYLE");
-                ui.rounded(cx + 148.0, by_opt, 138.0, 23.0, 6.0, hex(0xFFFFFF, if h_bck { 56 } else { 32 }));
-                ui.text_centered(Face::Medium, 11.5, cx + 217.0, by_opt + 3.5, hex(0xFFFFFF, 255), "BACK");
+                ui.rounded(cx, by_opt, 138.0, 23.0, 6.0, hex(p_border, if h_rst { 46 } else { 24 }));
+                ui.text_centered(Face::Medium, 11.5, cx + 69.0, by_opt + 3.5, hex(p_text, 255), "RESET STYLE");
+                ui.rounded(cx + 148.0, by_opt, 138.0, 23.0, 6.0, hex(p_border, if h_bck { 46 } else { 24 }));
+                ui.text_centered(Face::Medium, 11.5, cx + 217.0, by_opt + 3.5, hex(p_text, 255), "BACK");
             } else {
                 // 2-Column Module Card Grid drawn FIRST so top/bottom masks clip cleanly on scroll
                 let grid_y = cy + 31.0;
@@ -2172,10 +2534,10 @@ impl Game<'_> {
                 // Discrete scrollbar (`Ui.scrollbar`, `RShiftScreen.java:1783-1789`)
                 if max_scroll > 1.0 {
                     let sb_cx = cx + cw - 3.5;
-                    ui.rounded(sb_cx - 1.5, grid_y, 3.5, view_h, 1.8, hex(0xFFFFFF, 20));
+                    ui.rounded(sb_cx - 1.5, grid_y, 3.5, view_h, 1.8, hex(p_border, 22));
                     let thumb_h = ((view_h / content_h) * view_h).clamp(28.0, view_h);
                     let thumb_y = grid_y + (scroll / max_scroll) * (view_h - thumb_h);
-                    ui.rounded(sb_cx - 2.0, thumb_y, 4.5, thumb_h, 2.2, hex(0x22C55E, 185));
+                    ui.rounded(sb_cx - 2.0, thumb_y, 4.5, thumb_h, 2.2, hex(p_accent, 185));
                 }
 
                 // Top & bottom clip masks so scrolled cards slide cleanly under Category Bar & Search
@@ -2259,8 +2621,23 @@ impl Game<'_> {
                 144.0 * k_to_gui,
             );
             ui.finish();
-            (header_logo, flight_start, grid_wm, tel_logo)
+            (header_logo, flight_start, grid_wm, tel_logo, cosmetics_pv_rect)
         };
+
+        if self.pvp.astucy.tab == 1
+            && let Some([x0, y0, x1, y1]) = cosmetics_pv_rect
+        {
+            let pv_size = ((y1 - y0) * 0.40).clamp(44.0, 96.0);
+            self.draw_cosmetics_preview(
+                batch,
+                x0,
+                y0,
+                x1,
+                y1,
+                pv_size,
+                self.pvp.astucy.cosmetics_preview_yaw,
+            );
+        }
 
         // Subtle official logo watermark inside the module grid
         if self.pvp.astucy.tab == 0 && self.pvp.astucy.editing_mod.is_none() {
@@ -2374,20 +2751,33 @@ impl Game<'_> {
             ui.text(Face::Medium, 11.5, rx + 4.0, badge_y + 1.5, hex(0x33C46E, 255), &badge);
         }
 
-        // Bottom footer `BACK TO MENU` button (`156x24` at `uw / 2 - 78, uh - 32`, `HudEditorScreen.java:307-312`)
-        let bx_exit = uw * 0.5 - 78.0;
+        // Bottom footer `RESET LAYOUT` + `BACK TO MENU` buttons
+        let bx_reset = uw * 0.5 - 136.0;
+        let bx_exit = uw * 0.5 + 10.0;
         let by_exit = uh - 32.0;
-        let hov_exit = mx >= bx_exit && mx < bx_exit + 156.0 && my >= by_exit && my < by_exit + 24.0;
+        let hov_reset = mx >= bx_reset && mx < bx_reset + 126.0 && my >= by_exit && my < by_exit + 24.0;
+        let hov_exit = mx >= bx_exit && mx < bx_exit + 136.0 && my >= by_exit && my < by_exit + 24.0;
+        ui.rounded(
+            bx_reset,
+            by_exit,
+            126.0,
+            24.0,
+            7.0,
+            if hov_reset { hex(0x191E25, 220) } else { hex(0x191E25, 175) },
+        );
+        ui.border(bx_reset, by_exit, 126.0, 24.0, 7.0, hex(0xFFFFFF, if hov_reset { 78 } else { 36 }));
+        ui.text_centered(Face::Medium, 11.5, bx_reset + 63.0, by_exit + 3.5, hex(0xCBD5E1, 255), "RESET LAYOUT");
+
         ui.rounded(
             bx_exit,
             by_exit,
-            156.0,
+            136.0,
             24.0,
             7.0,
             if hov_exit { hex(0x191E25, 220) } else { hex(0x191E25, 175) },
         );
-        ui.border(bx_exit, by_exit, 156.0, 24.0, 7.0, hex(0xFFFFFF, if hov_exit { 78 } else { 36 }));
-        ui.text_centered(Face::Medium, 12.0, uw * 0.5, by_exit + 3.5, hex(0xFFFFFF, 255), "BACK TO MENU");
+        ui.border(bx_exit, by_exit, 136.0, 24.0, 7.0, hex(0xFFFFFF, if hov_exit { 78 } else { 36 }));
+        ui.text_centered(Face::Medium, 12.0, bx_exit + 68.0, by_exit + 3.5, hex(0xFFFFFF, 255), "BACK TO MENU");
         ui.finish();
     }
 
@@ -2403,10 +2793,21 @@ impl Game<'_> {
         let k_from_gui = ui.batch.scale / ui.density;
 
         if !self.pvp.astucy.in_menu {
-            // 1. Bottom `BACK TO MENU` button (`HudEditorScreen.java:182-188`)
-            let bx_exit = uw * 0.5 - 78.0;
+            // 1. Bottom `RESET LAYOUT` + `BACK TO MENU` buttons
+            let bx_reset = uw * 0.5 - 136.0;
+            let bx_exit = uw * 0.5 + 10.0;
             let by_exit = uh - 32.0;
-            if !right && mx >= bx_exit && mx < bx_exit + 156.0 && my >= by_exit && my < by_exit + 24.0 {
+            if !right && mx >= bx_reset && mx < bx_reset + 126.0 && my >= by_exit && my < by_exit + 24.0 {
+                self.audio.play_button_click();
+                let defaults = build_default_modules();
+                for (m, d) in self.pvp.astucy.mods.iter_mut().zip(&defaults) {
+                    m.anchor = d.anchor;
+                    m.scale = 1.0;
+                }
+                self.save_astucy_config();
+                return;
+            }
+            if !right && mx >= bx_exit && mx < bx_exit + 136.0 && my >= by_exit && my < by_exit + 24.0 {
                 self.audio.play_button_click();
                 self.close_astucy_screen();
                 return;
@@ -2488,7 +2889,7 @@ impl Game<'_> {
         }
 
         // Header Tabs
-        let tabs = [("MODULES", 74.0_f32), ("MODS", 54.0), ("SETTINGS", 72.0)];
+        let tabs = [("MODULES", 72.0_f32), ("DANCES", 64.0), ("MODS", 52.0), ("SETTINGS", 70.0)];
         let mut tx = px + side_w + 16.0;
         for (ti, &(_, tw)) in tabs.iter().enumerate() {
             if mx >= tx && mx < tx + tw && my >= py + 4.0 && my < py + top_h {
@@ -2535,7 +2936,87 @@ impl Game<'_> {
         let cw = pw - side_w - 22.0;
         let ch = ph - top_h - 22.0;
 
-        if self.pvp.astucy.tab == 2 {
+        if self.pvp.astucy.tab == 1 {
+            self.pvp.astucy.ensure_cosmetics_loaded();
+            let pv_w = 198.0_f32;
+            let left_w = (cw - pv_w - 10.0).max(260.0);
+            let pv_x = cx + cw - pv_w;
+            let pv_y = cy;
+            let pv_h = ch - 18.0;
+            if self.emote_playing().is_some() {
+                let st_x = pv_x + pv_w - 46.0;
+                let st_y = pv_y + 6.0;
+                if mx >= st_x && mx < st_x + 38.0 && my >= st_y && my < st_y + 18.0 {
+                    self.audio.play_button_click();
+                    self.stop_emote();
+                    return;
+                }
+            }
+            if mx >= pv_x && mx < pv_x + pv_w && my >= pv_y && my < pv_y + pv_h {
+                self.pvp.astucy.cosmetics_preview_drag =
+                    Some((mx, self.pvp.astucy.cosmetics_preview_yaw));
+                return;
+            }
+            let e_cats = ["ALL", "DANCES (LOOP)", "EMOTES"];
+            let mut fcx = cx + 4.0;
+            let fcy = cy + 23.0;
+            for (ci, &clbl) in e_cats.iter().enumerate() {
+                let bw = ui.measure(Face::Medium, 10.0, clbl) + 14.0;
+                if mx >= fcx && mx < fcx + bw && my >= fcy && my < fcy + 20.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.emotes_cat = ci as u8;
+                    self.pvp.astucy.emotes_scroll_target = 0.0;
+                    return;
+                }
+                fcx += bw + 5.0;
+            }
+            let ecat = self.pvp.astucy.emotes_cat;
+            let filtered: Vec<_> = self
+                .pvp
+                .astucy
+                .cosmetics_catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot == horizon_cosmetics::Slot::Emote)
+                .filter(|(_, c)| {
+                    let looping = c.item.emote.as_ref().is_some_and(|e| e.looping);
+                    match ecat {
+                        1 => looping,
+                        2 => !looping,
+                        _ => true,
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let list_y = cy + 50.0;
+            let list_h = (ch - 70.0).max(100.0);
+            let card_h = 56.0_f32;
+            let gap = 7.0_f32;
+            let card_w = (left_w - gap - 8.0) * 0.5;
+            let scroll_y = self.pvp.astucy.emotes_scroll;
+            for (pos, &cat_idx) in filtered.iter().enumerate() {
+                let row = pos / 2;
+                let col = pos % 2;
+                let rx = cx + col as f32 * (card_w + gap);
+                let ry = list_y + row as f32 * (card_h + gap) - scroll_y;
+                if mx >= rx && mx < rx + card_w && my >= ry && my < ry + card_h
+                    && my >= list_y && my < list_y + list_h
+                {
+                    let id = self.pvp.astucy.cosmetics_catalog[cat_idx].id.clone();
+                    let pill_x = rx + card_w - 48.0;
+                    let pill_y = ry + 8.0;
+                    let clicked_play = mx >= pill_x && mx < pill_x + 40.0 && my >= pill_y && my < pill_y + 17.0;
+                    self.audio.play_button_click();
+                    if clicked_play {
+                        self.close_astucy_screen();
+                    }
+                    self.play_emote(&id);
+                    return;
+                }
+            }
+            return;
+        }
+        if self.pvp.astucy.tab == 3 {
             for i in 0..4 {
                 let ry = cy + 24.0 + i as f32 * 40.0;
                 if mx >= cx && mx < cx + cw && my >= ry && my < ry + 34.0 {
@@ -2570,6 +3051,77 @@ impl Game<'_> {
 
         // Full Module Options View clicks
         if let Some(edit_idx) = self.pvp.astucy.editing_mod {
+            let is_nametags = self.pvp.astucy.mods.get(edit_idx).is_some_and(|m| m.id == "nametags");
+            if is_nametags {
+                let sx = cx + (cw * 0.44).round();
+                let row_y0 = cy + 42.0;
+                let row_h = 34.0;
+                self.pvp.astucy.custom_nick_focused = false;
+                if mx >= sx && mx < sx + 72.0 && my >= row_y0 + 2.0 && my < row_y0 + 24.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.nametags_show_own = !self.pvp.astucy.nametags_show_own;
+                    self.save_astucy_config();
+                    return;
+                }
+                let r1 = row_y0 + row_h;
+                let mut mx_m = sx;
+                for mi in 0..3_u8 {
+                    let mw = 68.0_f32;
+                    if mx >= mx_m && mx < mx_m + mw && my >= r1 + 2.0 && my < r1 + 24.0 {
+                        self.audio.play_button_click();
+                        self.pvp.astucy.nametags_own_mode = mi;
+                        self.save_astucy_config();
+                        return;
+                    }
+                    mx_m += mw + 6.0;
+                }
+                if self.pvp.astucy.nametags_own_mode == 1
+                    && mx >= mx_m && mx < mx_m + 64.0 && my >= r1 + 2.0 && my < r1 + 24.0
+                {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.nametags_own_seed = self.pvp.astucy.nametags_own_seed.wrapping_add(7919).max(1);
+                    self.save_astucy_config();
+                    return;
+                }
+                let r2 = row_y0 + row_h * 2.0;
+                if mx >= sx && mx < sx + 216.0 && my >= r2 + 1.0 && my < r2 + 25.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.custom_nick_focused = true;
+                    self.pvp.astucy.nametags_own_mode = 2;
+                    return;
+                }
+                let r3 = row_y0 + row_h * 3.0;
+                if mx >= sx && mx < sx + 72.0 && my >= r3 + 2.0 && my < r3 + 24.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.nametags_hide_others = !self.pvp.astucy.nametags_hide_others;
+                    self.save_astucy_config();
+                    return;
+                }
+                let r4 = row_y0 + row_h * 4.0;
+                if mx >= sx && mx < sx + 72.0 && my >= r4 + 2.0 && my < r4 + 24.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.nametags_randomize_others = !self.pvp.astucy.nametags_randomize_others;
+                    self.save_astucy_config();
+                    return;
+                }
+                let by_opt = cy + ch - 26.0;
+                if mx >= cx && mx < cx + 138.0 && my >= by_opt && my < by_opt + 23.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.nametags_show_own = true;
+                    self.pvp.astucy.nametags_own_mode = 0;
+                    self.pvp.astucy.nametags_hide_others = false;
+                    self.pvp.astucy.nametags_randomize_others = false;
+                    self.save_astucy_config();
+                    return;
+                }
+                if mx >= cx + 148.0 && mx < cx + 286.0 && my >= by_opt && my < by_opt + 23.0 {
+                    self.audio.play_button_click();
+                    self.pvp.astucy.editing_mod = None;
+                    self.pvp.astucy.cat_opened_at = Instant::now();
+                    return;
+                }
+                return;
+            }
             let is_crosshair = self.pvp.astucy.mods.get(edit_idx).is_some_and(|m| m.id == "crosshair");
             if is_crosshair {
                 let cell = 11.0_f32;
@@ -2807,6 +3359,17 @@ impl Game<'_> {
 
     pub(super) fn astucy_mouse_drag(&mut self) {
         if self.pvp.astucy.in_menu {
+            if let Some((start_mx, start_yaw)) = self.pvp.astucy.cosmetics_preview_drag {
+                let size = self
+                    .renderer
+                    .as_ref()
+                    .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+                let mut dummy = HudBatch::new(size);
+                let ui = Ui::new(&self.gui.atlas, &mut dummy, self.cursor);
+                let dx = ui.cursor.0 - start_mx;
+                self.pvp.astucy.cosmetics_preview_yaw = (start_yaw + dx * 1.4).rem_euclid(360.0);
+                return;
+            }
             if let Some(paint) = self.pvp.astucy.crosshair_paint {
                 let size = self
                     .renderer
@@ -2872,6 +3435,7 @@ impl Game<'_> {
     }
 
     pub(super) fn astucy_mouse_release(&mut self) {
+        self.pvp.astucy.cosmetics_preview_drag = None;
         if self.pvp.astucy.crosshair_paint.take().is_some() {
             self.save_astucy_config();
         }
@@ -2882,7 +3446,23 @@ impl Game<'_> {
 
     pub(super) fn astucy_mouse_scroll(&mut self, d: f64) {
         if self.pvp.astucy.in_menu {
-            self.pvp.astucy.scroll_target = (self.pvp.astucy.scroll_target - (d as f32) * 38.0).max(0.0);
+            if let Some((start_mx, start_yaw)) = self.pvp.astucy.cosmetics_preview_drag {
+                let size = self
+                    .renderer
+                    .as_ref()
+                    .map_or([1280, 720], |r| [r.config.width, r.config.height]);
+                let mut dummy = HudBatch::new(size);
+                let ui = Ui::new(&self.gui.atlas, &mut dummy, self.cursor);
+                let dx = ui.cursor.0 - start_mx;
+                self.pvp.astucy.cosmetics_preview_yaw = (start_yaw + dx * 1.4).rem_euclid(360.0);
+                return;
+            }
+            if self.pvp.astucy.tab == 1 {
+                self.pvp.astucy.emotes_scroll_target =
+                    (self.pvp.astucy.emotes_scroll_target - (d as f32) * 38.0).max(0.0);
+            } else {
+                self.pvp.astucy.scroll_target = (self.pvp.astucy.scroll_target - (d as f32) * 38.0).max(0.0);
+            }
             return;
         }
         let (cx, cy) = self.cursor;
@@ -2914,6 +3494,31 @@ impl Game<'_> {
         }
         if !self.pvp.astucy.in_menu {
             return false;
+        }
+        if self.pvp.astucy.custom_nick_focused {
+            match key {
+                KeyCode::Backspace => {
+                    self.pvp.astucy.nametags_custom_nick.pop();
+                    self.save_astucy_config();
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape => {
+                    self.pvp.astucy.custom_nick_focused = false;
+                    self.save_astucy_config();
+                    return true;
+                }
+                _ => {
+                    if let Some(t) = text {
+                        for ch in t.chars() {
+                            if !ch.is_control() && self.pvp.astucy.nametags_custom_nick.len() < 16 {
+                                self.pvp.astucy.nametags_custom_nick.push(ch);
+                            }
+                        }
+                        self.save_astucy_config();
+                        return true;
+                    }
+                }
+            }
         }
         if self.pvp.astucy.search_focused {
             let instant_cat = Instant::now() - std::time::Duration::from_secs(1);
