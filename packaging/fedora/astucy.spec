@@ -1,3 +1,5 @@
+%global debug_package %{nil}
+
 Name:           astucy
 Version:        0.2.0
 Release:        1%{?dist}

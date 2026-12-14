@@ -17,7 +17,7 @@ fi
 echo "==> Building Horizon Rust Client & Prepare (release)..."
 (
   cd horizon
-  cargo build --release -p horizon-client --bin horizon-client --bin horizon-prepare
+  cargo build --release -p horizon-client --bin horizon-client -p horizon-prepare --bin horizon-prepare
 )
 
 echo "==> Building Astucy Native Launcher (release)..."

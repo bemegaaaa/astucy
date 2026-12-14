@@ -28,7 +28,7 @@ jobs:
 
       - name: Build Horizon Rust Client & Prepare
         working-directory: horizon
-        run: cargo build --release -p horizon-client --bin horizon-client --bin horizon-prepare
+        run: cargo build --release -p horizon-client --bin horizon-client -p horizon-prepare --bin horizon-prepare
 
       - name: Build Astucy Native Launcher
         working-directory: launcher/src-tauri
