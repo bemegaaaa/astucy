@@ -421,6 +421,28 @@ pub fn atlases(root: &Path) -> BTreeMap<String, Vec<SpriteSource>> {
     out
 }
 
+/// Every `single` alias (`"sprite"` != `"resource"`) from `minecraft:blocks` and
+/// `minecraft:items` atlases, mapping `qualified(sprite) -> qualified(resource)`.
+pub fn single_aliases(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (atlas, sources) in atlases(root) {
+        if atlas != "minecraft:blocks" && atlas != "minecraft:items" {
+            continue;
+        }
+        for source in sources {
+            if let SpriteSource::Single {
+                resource,
+                sprite: Some(alias),
+            } = source
+                && alias != resource
+            {
+                out.insert(alias, resource);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +496,24 @@ mod tests {
             decode(r#"{"sources":[{"type":"unstitch","resource":"x","regions":[]}]}"#).is_none()
         );
         assert!(decode(r#"{"sources":[{"type":"horizon"}]}"#).is_none());
+    }
+    #[test]
+    fn single_aliases_maps_renamed_sprites() {
+        let dir = std::env::temp_dir().join(format!("horizon-single-aliases-{}", std::process::id()));
+        let atlases_dir = dir.join("assets/minecraft/atlases");
+        fs::create_dir_all(&atlases_dir).unwrap();
+        fs::write(
+            atlases_dir.join("blocks.json"),
+            r#"{"sources":[
+                {"type":"single","resource":"minecraft:item/paper","sprite":"ia:253"},
+                {"type":"single","resource":"minecraft:item/stick"}
+            ]}"#,
+        )
+        .unwrap();
+        let aliases = single_aliases(&dir);
+        assert_eq!(aliases.get("ia:253").map(String::as_str), Some("minecraft:item/paper"));
+        assert!(!aliases.contains_key("minecraft:item/stick"));
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn unstitch_cuts_by_divisor() {

@@ -544,6 +544,7 @@ fn submit_quads(
 /// (every unique animation frame) and the items atlas's palette sprites.
 struct FileSprites {
     root: PathBuf,
+    aliases: BTreeMap<String, String>,
     permutations: Vec<PalettedPermutations>,
     cache: Mutex<HashMap<String, Option<SpriteMask>>>,
     /// Sprites with a pixel that is neither fully transparent nor opaque
@@ -587,11 +588,13 @@ impl FileSprites {
         Some((w as usize, h as usize, argb_pixels(&rgba)))
     }
     fn load(&self, sprite: &str) -> Option<SpriteMask> {
-        let png = self.png(sprite, "textures");
-        let (iw, ih, argb) = match self.image(sprite, "textures") {
+        let key = crate::atlas_sources::qualified(sprite);
+        let target = self.aliases.get(&key).map(String::as_str).unwrap_or(sprite);
+        let png = self.png(target, "textures");
+        let (iw, ih, argb) = match self.image(target, "textures") {
             Some(image) => image,
             None => {
-                let p = self.permutations.iter().find_map(|s| s.find(sprite))?;
+                let p = self.permutations.iter().find_map(|s| s.find(target))?;
                 let (w, h, mut pixels) = self.image(p.base, "textures")?;
                 let (_, _, key) = self.image(p.palette_key, "textures/palettes")?;
                 let (_, _, target) = self.image(p.palette, "textures/palettes")?;
@@ -790,6 +793,11 @@ impl ItemRenderer {
         } else {
             (library?, None)
         };
+        let aliases = if drawn {
+            crate::atlas_sources::single_aliases(root)
+        } else {
+            BTreeMap::new()
+        };
         let permutations = PalettedPermutations::from_atlas(
             &fs::read_to_string(root.join("assets/minecraft/atlases/items.json"))
                 .unwrap_or_default(),
@@ -828,6 +836,7 @@ impl ItemRenderer {
             library,
             sprites: FileSprites {
                 root: root.to_path_buf(),
+                aliases,
                 permutations,
                 cache: Mutex::default(),
                 translucent: Mutex::default(),

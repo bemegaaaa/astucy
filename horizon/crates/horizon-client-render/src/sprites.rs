@@ -135,6 +135,9 @@ pub struct Sprites {
     /// Textures [`Sprites::prefetch`] decoded ahead of their insert, by sprite name or
     /// resource path.
     ready: std::collections::HashMap<String, crate::sprite_cache::Decoded>,
+    /// `Single` sprite aliases from `atlases/blocks.json` and `atlases/items.json`.
+    aliases: BTreeMap<String, String>,
+    aliases_loaded: bool,
 }
 /// Edge length of vanilla's block textures: the smallest array layer.
 pub const SPRITE_SIZE: u32 = 16;
@@ -353,6 +356,7 @@ impl Sprites {
     /// [`Sprites::insert`] without the missing-texture fallback: a file that doesn't load is an
     /// error, and nothing is added.
     pub fn try_insert(&mut self, root: &Path, name: &str) -> Result<u32> {
+        self.ensure_aliases(root);
         match self.layers.get(name) {
             Some(layer) => Ok(*layer),
             None => self.load(root, name),
@@ -362,6 +366,7 @@ impl Sprites {
     /// or does not load (a resource pack's filter or a broken file) becomes
     /// vanilla's missing texture, as in a stitched atlas.
     pub fn insert(&mut self, root: &Path, name: &str) -> Result<u32> {
+        self.ensure_aliases(root);
         if let Some(layer) = self.layers.get(name) {
             return Ok(*layer);
         }
@@ -402,7 +407,14 @@ impl Sprites {
     /// them in its own order, so the layers are the same as without it. What is already a
     /// layer or in the disk cache is skipped; what fails to decode is left for the insert,
     /// which reports it.
+    fn ensure_aliases(&mut self, root: &Path) {
+        if !self.aliases_loaded {
+            self.aliases = crate::atlas_sources::single_aliases(root);
+            self.aliases_loaded = true;
+        }
+    }
     pub fn prefetch<'a>(&mut self, root: &Path, names: impl IntoIterator<Item = &'a str>) {
+        self.ensure_aliases(root);
         let names: Vec<&str> = names
             .into_iter()
             .filter(|name| {
@@ -413,9 +425,14 @@ impl Sprites {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        let aliases = &self.aliases;
         let decoded = crate::par::par_map(&names, |name| {
             if name.contains(':') {
-                Self::decode(root, name).ok()
+                let resolved = aliases
+                    .get(&crate::atlas_sources::qualified(name))
+                    .map(String::as_str)
+                    .unwrap_or(name);
+                Self::decode(root, resolved).ok()
             } else {
                 Self::decode_file(&root.join(name), name).ok()
             }
@@ -437,7 +454,14 @@ impl Sprites {
             None => {
                 let decoded = match self.ready.remove(name) {
                     Some(decoded) => decoded,
-                    None => Self::decode(root, name)?,
+                    None => {
+                        let resolved = self
+                            .aliases
+                            .get(&crate::atlas_sources::qualified(name))
+                            .map(String::as_str)
+                            .unwrap_or(name);
+                        Self::decode(root, resolved)?
+                    }
                 };
                 if let Some(disk) = disk {
                     disk.insert(name, decoded.clone());
