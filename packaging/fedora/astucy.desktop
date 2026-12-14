@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Astucy Client
+Comment=Astucy Native Minecraft Client & Launcher
+Exec=/usr/bin/astucy-launcher
+Icon=astucy
+Terminal=false
+Categories=Game;
+StartupWMClass=astucy-launcher

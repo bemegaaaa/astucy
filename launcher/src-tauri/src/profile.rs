@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 
 /// Perfil do Astucy (mesmo que o motor de launch usa).
 fn profile_root() -> Result<PathBuf, String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA não definido".to_string())?;
-    Ok(Path::new(&appdata).join(".minecraft").join("astucy-profile"))
+    Ok(crate::engine::mc_root().join("astucy-profile"))
 }
 
 pub(crate) fn mods_dir() -> Result<PathBuf, String> {
@@ -242,13 +241,7 @@ pub fn set_mod_enabled(file: String, enabled: bool) -> Result<(), String> {
 #[tauri::command]
 pub fn open_mods_folder() -> Result<String, String> {
     let dir = mods_dir()?;
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| format!("abrir explorer: {e}"))?;
-    }
+    crate::engine::open_path_in_fm(&dir)?;
     Ok(dir.to_string_lossy().to_string())
 }
 

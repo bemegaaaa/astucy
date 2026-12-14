@@ -2384,8 +2384,8 @@ fn text(ui: &mut egui::Ui, s: &str, size: f32, color: Color32, bold: bool) {
  * ================================================================== */
 
 fn skins_dir() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("com.astucy.launcher").join("skins"))
+    engine::config_base_dir()
+        .map(|d| d.join("skins"))
         .unwrap_or_else(|_| PathBuf::from("skins"))
 }
 
@@ -3812,9 +3812,7 @@ fn now() -> f64 {
 }
 
 fn mc_root() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join(".minecraft"))
-        .unwrap_or_else(|_| PathBuf::from(".minecraft"))
+    engine::mc_root()
 }
 
 fn mods_dir() -> PathBuf {
@@ -3822,23 +3820,41 @@ fn mods_dir() -> PathBuf {
 }
 
 fn system_is_light() -> bool {
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "/v",
-            "AppsUseLightTheme",
-        ])
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("0x1"),
-        Err(_) => false,
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output();
+        return match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains("0x1"),
+            Err(_) => false,
+        };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            return s.contains("prefer-light");
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
     }
 }
 
 fn settings_file() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("com.astucy.launcher").join("settings.json"))
+    engine::config_base_dir()
+        .map(|d| d.join("settings.json"))
         .unwrap_or_else(|_| PathBuf::from("settings.json"))
 }
 

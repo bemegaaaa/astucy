@@ -8,9 +8,83 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt; // creation_flags (silencioso, sem console)
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
+
+fn silence_cmd(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn config_base_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA não definido".to_string())?;
+        return Ok(Path::new(&appdata).join("com.astucy.launcher"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(Path::new(&xdg).join("com.astucy.launcher"));
+        }
+        let home = std::env::var("HOME").map_err(|_| "HOME não definido".to_string())?;
+        Ok(Path::new(&home).join(".config").join("com.astucy.launcher"))
+    }
+}
+
+pub fn data_base_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let local = std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA não definido".to_string())?;
+        return Ok(Path::new(&local).join("astucy"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(Path::new(&xdg).join("astucy"));
+        }
+        let home = std::env::var("HOME").map_err(|_| "HOME não definido".to_string())?;
+        Ok(Path::new(&home).join(".local").join("share").join("astucy"))
+    }
+}
+
+pub fn open_path_in_fm(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(path);
+        silence_cmd(&mut cmd)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("abrir {}: {e}", path.display()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("abrir {}: {e}", path.display()))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("abrir {}: {e}", path.display()))
+    }
+}
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const USER_AGENT: &str = "AstucyLauncher/0.1 (privado)";
@@ -151,11 +225,10 @@ fn ensure_pack_entry(line: &str, pack: &str) -> Result<String, String> {
 }
 
 fn paths(version: &str) -> Result<Paths, String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA não definido")?;
-    let local = std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA não definido")?;
-    let mc = Path::new(&appdata).join(".minecraft");
-    let meta = Path::new(&local).join("astucy").join("meta");
-    let natives = Path::new(&local).join("astucy").join("natives").join(version);
+    let mc = mc_root();
+    let data = data_base_dir()?;
+    let meta = data.join("meta");
+    let natives = data.join("natives").join(version);
     for d in [&meta, &mc.join("libraries"), &mc.join("assets"), &mc.join("versions"),
               &natives.join("java"), &natives.join("jna"), &natives.join("lwjgl"), &natives.join("netty")] {
         std::fs::create_dir_all(d).map_err(|e| format!("criar dir {d:?}: {e}"))?;
@@ -164,17 +237,27 @@ fn paths(version: &str) -> Result<Paths, String> {
 }
 
 fn meta_dir() -> PathBuf {
-    let d = std::env::var("LOCALAPPDATA")
-        .map(|l| Path::new(&l).join("astucy").join("meta"))
+    let d = data_base_dir()
+        .map(|l| l.join("meta"))
         .unwrap_or_else(|_| PathBuf::from("astucy-meta"));
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
-fn mc_root() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|a| Path::new(&a).join(".minecraft"))
-        .unwrap_or_else(|_| PathBuf::from(".minecraft"))
+pub fn mc_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(a) = std::env::var("APPDATA") {
+            return Path::new(&a).join(".minecraft");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(h) = std::env::var("HOME") {
+            return Path::new(&h).join(".minecraft");
+        }
+    }
+    PathBuf::from(".minecraft")
 }
 
 /* ================================================================
@@ -340,28 +423,29 @@ fn fetch_json(url: &str, cache: Option<&Path>) -> Result<Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("json {url}: {e}"))
 }
 
-/// Diz ao Windows para rodar esse Java na GPU dedicada (a mesma preferência
-/// que o painel de gráficos do Windows grava). Sem isso o notebook costuma
-/// abrir o jogo na iGPU e o FPS despenca.
-fn expose_gpu(java: &Path) {
-    let exe = java.to_string_lossy().to_string();
-    let _ = std::process::Command::new("reg")
-        .args([
-            "add",
-            r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
-            "/v",
-            &exe,
-            "/t",
-            "REG_SZ",
-            "/d",
-            "GpuPreference=2;",
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+/// Diz ao Windows para rodar esse binário na GPU dedicada.
+#[cfg(windows)]
+fn expose_gpu(bin: &Path) {
+    let exe = bin.to_string_lossy().to_string();
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args([
+        "add",
+        r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+        "/v",
+        &exe,
+        "/t",
+        "REG_SZ",
+        "/d",
+        "GpuPreference=2;",
+        "/f",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    let _ = silence_cmd(&mut cmd).status();
 }
+
+#[cfg(not(windows))]
+fn expose_gpu(_bin: &Path) {}
 
 fn download_to(url: &str, dest: &Path, sha1: Option<&str>) -> Result<(), String> {
     if dest.exists() {
@@ -417,12 +501,7 @@ struct Verified {
 static VERIFIED: std::sync::Mutex<Option<HashMap<String, Verified>>> = std::sync::Mutex::new(None);
 
 fn verified_path() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    Some(
-        Path::new(&appdata)
-            .join("com.astucy.launcher")
-            .join("verified.json"),
-    )
+    Some(config_base_dir().ok()?.join("verified.json"))
 }
 
 fn with_verified<R>(f: impl FnOnce(&mut HashMap<String, Verified>) -> R) -> R {
@@ -872,9 +951,6 @@ fn ensure_assets(app: Option<&AppHandle>, v: &Value, mc: &Path) -> Result<PathBu
  * java
  * ================================================================ */
 
-/// Espaço onde javaw.exe roda sem abrir console (GUI sem terminal).
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Versão major do Java (parse de `java -version`): "1.8.0" → 8, "21.0.3" → 21.
 fn java_major(path: &Path) -> Option<u32> {
     // javaw.exe não escreve no console — sondar o java.exe irmão
@@ -883,11 +959,9 @@ fn java_major(path: &Path) -> Option<u32> {
     } else {
         path.to_path_buf()
     };
-    let out = std::process::Command::new(&probe)
-        .arg("-version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(&probe);
+    cmd.arg("-version");
+    let out = silence_cmd(&mut cmd).output().ok()?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -925,12 +999,10 @@ fn load_user_settings() -> UserSettings {
         rust_engine: true,
         jvm: None,
     };
-    let Ok(base) = std::env::var("APPDATA") else {
+    let Ok(dir) = config_base_dir() else {
         return s;
     };
-    let path = std::path::Path::new(&base)
-        .join("com.astucy.launcher")
-        .join("settings.json");
+    let path = dir.join("settings.json");
     let Ok(text) = std::fs::read_to_string(path) else {
         return s;
     };
@@ -968,19 +1040,40 @@ fn load_user_settings() -> UserSettings {
  * Motor Rust (Horizon 26.3 — Astucy Native Rust Client)
  * ================================================================ */
 
+#[cfg(windows)]
+const HORIZON_DIST_SUBDIR: &str = "horizon-windows-x64";
+#[cfg(not(windows))]
+const HORIZON_DIST_SUBDIR: &str = "horizon-linux-x64";
+
+#[cfg(windows)]
+const HORIZON_CLIENT_BIN: &str = "horizon-client.exe";
+#[cfg(not(windows))]
+const HORIZON_CLIENT_BIN: &str = "horizon-client";
+
+#[cfg(windows)]
+const HORIZON_PREPARE_BIN: &str = "horizon-prepare.exe";
+#[cfg(not(windows))]
+const HORIZON_PREPARE_BIN: &str = "horizon-prepare";
+
 pub fn horizon_root() -> Option<PathBuf> {
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    Some(Path::new(&local).join("astucy").join("horizon"))
+    Some(data_base_dir().ok()?.join("horizon"))
 }
 
 pub fn horizon_dist_dir() -> Option<PathBuf> {
-    let dist = horizon_root()?.join("dist").join("horizon-windows-x64");
-    let dist_bin = dist.join("horizon-client.exe");
-    if dist_bin.exists() && dist.join("horizon-prepare.exe").exists() {
-        Some(dist)
-    } else {
-        None
+    if let Some(root) = horizon_root() {
+        let dist = root.join("dist").join(HORIZON_DIST_SUBDIR);
+        if dist.join(HORIZON_CLIENT_BIN).exists() && dist.join(HORIZON_PREPARE_BIN).exists() {
+            return Some(dist);
+        }
     }
+    #[cfg(target_os = "linux")]
+    for sys_dir in ["/usr/share/astucy", "/usr/local/share/astucy"] {
+        let dist = PathBuf::from(sys_dir);
+        if dist.join(HORIZON_CLIENT_BIN).exists() && dist.join(HORIZON_PREPARE_BIN).exists() {
+            return Some(dist);
+        }
+    }
+    None
 }
 
 pub fn horizon_resources_dir() -> Option<PathBuf> {
@@ -1025,7 +1118,7 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         .ok_or_else(|| "tag ausente".to_string())?
         .to_string();
 
-    let h_root = horizon_root().ok_or_else(|| "LOCALAPPDATA ausente".to_string())?;
+    let h_root = horizon_root().ok_or_else(|| "diretório de dados ausente".to_string())?;
     let tag_file = h_root.join(".github-release-tag");
     let current_tag = std::fs::read_to_string(&tag_file).unwrap_or_default();
     if current_tag.trim() == tag {
@@ -1043,7 +1136,7 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         .cloned()
         .unwrap_or_default();
 
-    let download_asset = |names: &[&str], dest: &Path, expect_pe: bool| -> Result<bool, String> {
+    let download_asset = |names: &[&str], dest: &Path| -> Result<bool, String> {
         let Some(url) = assets.iter().find_map(|a| {
             let n = a.get("name").and_then(|v| v.as_str())?;
             names
@@ -1062,7 +1155,13 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
             .map_err(|e| format!("download status: {e}"))?
             .bytes()
             .map_err(|e| format!("download bytes: {e}"))?;
-        if bytes.len() < 1024 || (expect_pe && !bytes.starts_with(b"MZ")) {
+        #[cfg(windows)]
+        let magic_ok = bytes.starts_with(b"MZ");
+        #[cfg(target_os = "linux")]
+        let magic_ok = bytes.starts_with(b"\x7fELF");
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let magic_ok = true;
+        if bytes.len() < 1024 || !magic_ok {
             return Err("asset inválido".into());
         }
         if let Some(parent) = dest.parent() {
@@ -1070,6 +1169,11 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         }
         let tmp = dest.with_extension("tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| format!("gravar update: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
         if std::fs::rename(&tmp, dest).is_err() {
             let old = dest.with_extension("old");
             let _ = std::fs::remove_file(&old);
@@ -1084,20 +1188,25 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         Ok(true)
     };
 
-    let dist = h_root.join("dist").join("horizon-windows-x64");
+    let dist = h_root.join("dist").join(HORIZON_DIST_SUBDIR);
+    #[cfg(windows)]
+    let (client_assets, prepare_assets, launcher_assets) = (
+        ["horizon-client.exe", "horizon-client-windows-x64.exe"],
+        ["horizon-prepare.exe", "horizon-prepare-windows-x64.exe"],
+        ["launcher.exe", "Astucy-Launcher.exe"],
+    );
+    #[cfg(not(windows))]
+    let (client_assets, prepare_assets, launcher_assets) = (
+        ["horizon-client-linux-x64", "horizon-client"],
+        ["horizon-prepare-linux-x64", "horizon-prepare"],
+        ["Astucy-Launcher-linux-x64", "astucy-launcher"],
+    );
+
     let mut client_updated = false;
-    if download_asset(
-        &["horizon-client.exe", "horizon-client-windows-x64.exe"],
-        &dist.join("horizon-client.exe"),
-        true,
-    )? {
+    if download_asset(&client_assets, &dist.join(HORIZON_CLIENT_BIN))? {
         client_updated = true;
     }
-    if download_asset(
-        &["horizon-prepare.exe", "horizon-prepare-windows-x64.exe"],
-        &dist.join("horizon-prepare.exe"),
-        true,
-    )? {
+    if download_asset(&prepare_assets, &dist.join(HORIZON_PREPARE_BIN))? {
         client_updated = true;
     }
 
@@ -1105,7 +1214,7 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
     let mut launcher_updated = false;
     if tag_ver != env!("CARGO_PKG_VERSION")
         && let Ok(exe) = std::env::current_exe()
-        && download_asset(&["launcher.exe", "Astucy-Launcher.exe"], &exe, true)?
+        && download_asset(&launcher_assets, &exe)?
     {
         launcher_updated = true;
     }
@@ -1132,11 +1241,11 @@ fn launch_horizon_rust(
     let dist = horizon_dist_dir().ok_or_else(|| {
         fail(
             app,
-            "Astucy Client não encontrado em %LOCALAPPDATA%\\astucy\\horizon.",
+            "Astucy Client não encontrado. Verifique a instalação ou a conexão com o GitHub.",
         )
     })?;
     let is_189 = target_version == "1.8.9";
-    let h_root = horizon_root().ok_or_else(|| fail(app, "LOCALAPPDATA não definido"))?;
+    let h_root = horizon_root().ok_or_else(|| fail(app, "diretório de dados não definido"))?;
     let res_dir = h_root.join("resources").join("26.3");
     let home_dir = if is_189 {
         h_root.join("home-1.8.9")
@@ -1158,19 +1267,21 @@ fn launch_horizon_rust(
     }
 
     // 2. Verificar se o bundle de recursos do Horizon já está pronto
-    let prepare_exe = dist.join("horizon-prepare.exe");
+    let prepare_exe = dist.join(HORIZON_PREPARE_BIN);
     let check_ok = ready_fast
         || (res_dir.join("horizon-resources.json").exists()
-            && std::process::Command::new(&prepare_exe)
-                .args(["--check", "--output"])
-                .arg(&res_dir)
-                .current_dir(&dist)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false));
+            && {
+                let mut chk = std::process::Command::new(&prepare_exe);
+                chk.args(["--check", "--output"])
+                    .arg(&res_dir)
+                    .current_dir(&dist)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                silence_cmd(&mut chk)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            });
 
     if !check_ok {
         let v = version_json(&p.mc, "26.3")?;
@@ -1222,9 +1333,9 @@ fn launch_horizon_rust(
             .arg("--progress")
             .arg("json")
             .current_dir(&dist)
-            .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        silence_cmd(&mut prep_cmd);
         if !java_home.as_os_str().is_empty() {
             prep_cmd.arg("--java-home").arg(&java_home);
             prep_cmd.env("JAVA_HOME", &java_home);
@@ -1278,7 +1389,7 @@ fn launch_horizon_rust(
             "iniciando Astucy 26.3"
         },
     );
-    let client_exe = dist.join("horizon-client.exe");
+    let client_exe = dist.join(HORIZON_CLIENT_BIN);
     expose_gpu(&client_exe);
 
     let base_game_dir = p.mc.join("astucy-profile");
@@ -1294,16 +1405,22 @@ fn launch_horizon_rust(
         let rp_189 = game_dir.join("resourcepacks");
         std::fs::create_dir_all(&base_rp).ok();
         if !rp_189.exists() {
-            let _ = std::process::Command::new("cmd")
-                .args([
+            #[cfg(windows)]
+            {
+                let mut mk = std::process::Command::new("cmd");
+                mk.args([
                     "/C",
                     "mklink",
                     "/J",
                     &rp_189.to_string_lossy(),
                     &base_rp.to_string_lossy(),
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+                ]);
+                let _ = silence_cmd(&mut mk).status();
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&base_rp, &rp_189);
+            }
         }
         for fname in ["servers.dat", "options.txt"] {
             let src = base_game_dir.join(fname);
@@ -1373,7 +1490,6 @@ fn launch_horizon_rust(
         .current_dir(&game_dir)
         .env("ASTUCY_LAUNCHER", &launcher_exe)
         .env("ASTUCY_MC_VERSION", target_version)
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(if session.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -1381,10 +1497,11 @@ fn launch_horizon_rust(
         })
         .stdout(out)
         .stderr(err);
+    silence_cmd(&mut cmd);
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| fail(app, &format!("spawn horizon-client.exe: {e}")))?;
+        .map_err(|e| fail(app, &format!("spawn {HORIZON_CLIENT_BIN}: {e}")))?;
 
     if let (Some(s), Some(mut stdin)) = (session, child.stdin.take()) {
         use std::io::Write;
@@ -1441,66 +1558,94 @@ static JAVA_CACHE: std::sync::Mutex<Option<Vec<(PathBuf, u32)>>> =
 
 fn java_candidates_scan() -> Vec<(PathBuf, u32)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    let bin_names = ["javaw.exe", "java.exe"];
+    #[cfg(not(windows))]
+    let bin_names = ["java"];
+
     if let Ok(home) = std::env::var("JAVA_HOME") {
-        candidates.push(Path::new(&home).join("bin").join("javaw.exe"));
-        candidates.push(Path::new(&home).join("bin").join("java.exe"));
+        for b in bin_names {
+            candidates.push(Path::new(&home).join("bin").join(b));
+        }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let astucy_java = Path::new(&local).join("astucy").join("java");
+    if let Ok(data) = data_base_dir() {
+        let astucy_java = data.join("java");
         if let Ok(entries) = std::fs::read_dir(&astucy_java) {
             for e in entries.flatten() {
-                candidates.push(e.path().join("bin").join("javaw.exe"));
-                candidates.push(e.path().join("bin").join("java.exe"));
-            }
-        }
-    }
-    for root_var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-        if let Ok(root) = std::env::var(root_var) {
-            for sub in ["Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Programs"] {
-                let dir = Path::new(&root).join(sub);
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for e in entries.flatten() {
-                        candidates.push(e.path().join("bin").join("javaw.exe"));
-                        candidates.push(e.path().join("bin").join("java.exe"));
-                    }
+                for b in bin_names {
+                    candidates.push(e.path().join("bin").join(b));
                 }
             }
         }
     }
-    // runtime do Minecraft Launcher (MSI): Program Files (x86)\Minecraft Launcher\runtime\*
-    if let Ok(x86) = std::env::var("PROGRAMFILES(X86)") {
-        let dir = Path::new(&x86).join("Minecraft Launcher").join("runtime");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                candidates.push(e.path().join("bin").join("javaw.exe"));
-                candidates.push(e.path().join("bin").join("java.exe"));
-            }
-        }
-    }
-    // runtime do Store launcher: %LOCALAPPDATA%\Packages\Microsoft.4297127D64EC6_*\LocalCache\Local\runtime
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let pkgs = Path::new(&local).join("Packages");
-        if let Ok(entries) = std::fs::read_dir(&pkgs) {
-            for e in entries
-                .flatten()
-                .filter(|x| x.file_name().to_string_lossy().starts_with("Microsoft.4297127D64EC6"))
-            {
-                let rt = e.path().join("LocalCache").join("Local").join("runtime");
-                if let Ok(sites) = std::fs::read_dir(&rt) {
-                    for s in sites.flatten() {
-                        candidates.push(s.path().join("bin").join("javaw.exe"));
-                        candidates.push(s.path().join("bin").join("java.exe"));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(out) = std::process::Command::new("where")
-        .arg("javaw")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    #[cfg(windows)]
     {
-        if out.status.success() {
+        for root_var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(root) = std::env::var(root_var) {
+                for sub in ["Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Programs"] {
+                    let dir = Path::new(&root).join(sub);
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for e in entries.flatten() {
+                            for b in bin_names {
+                                candidates.push(e.path().join("bin").join(b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // runtime do Minecraft Launcher (MSI): Program Files (x86)\Minecraft Launcher\runtime\*
+        if let Ok(x86) = std::env::var("PROGRAMFILES(X86)") {
+            let dir = Path::new(&x86).join("Minecraft Launcher").join("runtime");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    for b in bin_names {
+                        candidates.push(e.path().join("bin").join(b));
+                    }
+                }
+            }
+        }
+        // runtime do Store launcher: %LOCALAPPDATA%\Packages\Microsoft.4297127D64EC6_*\LocalCache\Local\runtime
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkgs = Path::new(&local).join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for e in entries
+                    .flatten()
+                    .filter(|x| x.file_name().to_string_lossy().starts_with("Microsoft.4297127D64EC6"))
+                {
+                    let rt = e.path().join("LocalCache").join("Local").join("runtime");
+                    if let Ok(sites) = std::fs::read_dir(&rt) {
+                        for s in sites.flatten() {
+                            for b in bin_names {
+                                candidates.push(s.path().join("bin").join(b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut wh = std::process::Command::new("where");
+        wh.arg("javaw");
+        if let Ok(out) = silence_cmd(&mut wh).output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                candidates.push(PathBuf::from(line.trim()));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for jvm_root in ["/usr/lib/jvm", "/usr/lib64/jvm", "/opt/java"] {
+            if let Ok(entries) = std::fs::read_dir(jvm_root) {
+                for e in entries.flatten() {
+                    candidates.push(e.path().join("bin").join("java"));
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("which").arg("java").output()
+            && out.status.success()
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 candidates.push(PathBuf::from(line.trim()));
             }
@@ -1523,9 +1668,15 @@ fn java_candidates_scan() -> Vec<(PathBuf, u32)> {
 }
 
 fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
-    let local = std::env::var("LOCALAPPDATA")
-        .map_err(|_| "LOCALAPPDATA não definido para baixar Java".to_string())?;
-    let base = Path::new(&local).join("astucy").join("java");
+    #[cfg(not(windows))]
+    {
+        return Err(format!(
+            "Java {major} não encontrado. No Fedora, instale com: sudo dnf install java-{major}-openjdk"
+        ));
+    }
+    #[cfg(windows)]
+    {
+    let base = data_base_dir()?.join("java");
     let dest_dir = base.join(format!("jre-{major}"));
     for exe_name in ["javaw.exe", "java.exe"] {
         let existing = dest_dir.join("bin").join(exe_name);
@@ -1589,6 +1740,7 @@ fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
         }
     }
     Err(format!("Java {major} baixado, mas javaw.exe não encontrado"))
+    }
 }
 
 /// Escolhe o Java certo para a versão: Java 8 exato nas antigas (17+ quebra o
@@ -1708,8 +1860,8 @@ fn dedupe_value_flags(argv: &mut Vec<String>, keys: &[&str]) {
 
 /// Journal de falhas de launch (a UI pode fechar antes de mostrar o toast).
 fn journal_launch_error(version: &str, msg: &str) {
-    let dir = std::env::var("LOCALAPPDATA")
-        .map(|l| Path::new(&l).join("astucy").join("logs"))
+    let dir = data_base_dir()
+        .map(|l| l.join("logs"))
         .unwrap_or_else(|_| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&dir);
     let line = format!(
@@ -1828,8 +1980,7 @@ fn fabric_profile(version: &str) -> Result<(String, serde_json::Value), String> 
 /// 2) consulta Fabric meta / Legacy Fabric meta para criar/atualizar `astucy-fabric-<v>`;
 /// 3) se a versão não tiver suporte no meta (ex.: snapshot/offline sem cache), cai no vanilla.
 fn ensure_fabric_profile(app: Option<&AppHandle>, version: &str) -> Result<String, String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA não definido")?;
-    let versions = Path::new(&appdata).join(".minecraft").join("versions");
+    let versions = mc_root().join("versions");
 
     let is_fabric = |id: &str| -> bool {
         std::fs::read_to_string(versions.join(id).join(format!("{id}.json")))
@@ -2306,15 +2457,17 @@ fn launch_inner(
     let launcher_exe = std::env::current_exe().unwrap_or_default();
     // troca de conta: o jogo anterior precisa fechar antes (mesma .minecraft)
     wait_previous_game();
-    let mut child = std::process::Command::new(&java)
+    let mut jvm_cmd = std::process::Command::new(&java);
+    jvm_cmd
         .args(&argv)
         .current_dir(&p.mc)
         // o mod usa isso pra saber qual launcher abrir ao trocar de conta
         .env("ASTUCY_LAUNCHER", &launcher_exe)
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(out)
-        .stderr(err)
+        .stderr(err);
+    silence_cmd(&mut jvm_cmd);
+    let mut child = jvm_cmd
         .spawn()
         .map_err(|e| fail(app, &format!("spawn javaw: {e}")))?;
 
@@ -2366,7 +2519,24 @@ fn memory_mb() -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn memory_mb() -> (u64, u64) {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    (total_kb / 1024, avail_kb / 1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn memory_mb() -> (u64, u64) {
     (0, 0)
 }
@@ -2392,12 +2562,7 @@ pub fn open_folder(kind: &str) -> Result<(), String> {
         _ => mc.clone(),
     };
     std::fs::create_dir_all(&path).ok();
-    std::process::Command::new("explorer")
-        .arg(&path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("abrir {}: {e}", path.display()))
+    open_path_in_fm(&path)
 }
 
 #[cfg(test)]

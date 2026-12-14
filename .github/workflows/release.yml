@@ -1,4 +1,4 @@
-name: Release Astucy (Windows Rust)
+name: Release Astucy (Windows & Fedora Linux)
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
         working-directory: launcher/src-tauri
         run: cargo build --release --bin launcher
 
-      - name: Stage release binaries
+      - name: Stage Windows binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -42,11 +42,58 @@ jobs:
           Copy-Item horizon/target/release/horizon-prepare.exe dist/horizon-prepare.exe
           Copy-Item launcher/src-tauri/target/release/launcher.exe dist/Astucy-Launcher.exe
 
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  build-fedora:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:41
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            git curl pkg-config cmake gcc gcc-c++ rpm-build \
+            alsa-lib-devel systemd-devel libxkbcommon-devel wayland-devel \
+            mesa-libGL-devel libX11-devel libXcursor-devel libXi-devel libXrandr-devel \
+            openssl-devel gtk3-devel webkit2gtk4.1-devel libsoup3-devel \
+            javascriptcoregtk4.1-devel libayatana-appindicator-gtk3-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rustup & stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Build Fedora binaries & RPM
+        run: |
+          chmod +x scripts/build-fedora.sh
+          ./scripts/build-fedora.sh
+
+      - name: Upload Fedora artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-fedora
+          path: dist/*
+
+  publish-release:
+    needs: [build-windows, build-fedora]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/Astucy-Launcher.exe
-            dist/horizon-client.exe
-            dist/horizon-prepare.exe
+          files: release-files/*

@@ -63,51 +63,47 @@ struct InstalledVersion {
     last_modified: u64,
 }
 
-/// Varredura real de %APPDATA%\.minecraft\versions (somente leitura).
+/// Varredura real de `.minecraft/versions` (somente leitura).
 #[tauri::command]
 fn list_versions() -> Vec<InstalledVersion> {
     let mut out = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let root = std::path::Path::new(&appdata)
-            .join(".minecraft")
-            .join("versions");
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if !entry.path().is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                // perfis internos criados pelo motor ("sempre Fabric") não são
-                // versões escolhíveis — o Astucy injeta o loader sozinho.
-                if name.starts_with("astucy-fabric-") || name.starts_with("fabric-loader-") {
-                    continue;
-                }
-                let kind = if name
-                    .split('.')
-                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-                {
-                    "release"
-                } else if name.starts_with('b') {
-                    "old_beta"
-                } else if name.starts_with('a') {
-                    "old_alpha"
-                } else if name.contains('w') {
-                    "snapshot"
-                } else {
-                    "outro"
-                };
-                let last_modified = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .ok()
-                            .map(|d| d.as_secs())
-                    })
-                    .unwrap_or(0);
-                out.push(InstalledVersion { name, kind: kind.to_string(), last_modified });
+    let root = engine::mc_root().join("versions");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
             }
+            let name = entry.file_name().to_string_lossy().to_string();
+            // perfis internos criados pelo motor ("sempre Fabric") não são
+            // versões escolhíveis — o Astucy injeta o loader sozinho.
+            if name.starts_with("astucy-fabric-") || name.starts_with("fabric-loader-") {
+                continue;
+            }
+            let kind = if name
+                .split('.')
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            {
+                "release"
+            } else if name.starts_with('b') {
+                "old_beta"
+            } else if name.starts_with('a') {
+                "old_alpha"
+            } else if name.contains('w') {
+                "snapshot"
+            } else {
+                "outro"
+            };
+            let last_modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs())
+                })
+                .unwrap_or(0);
+            out.push(InstalledVersion { name, kind: kind.to_string(), last_modified });
         }
     }
     out.sort_by_key(|v| std::cmp::Reverse(v.last_modified));

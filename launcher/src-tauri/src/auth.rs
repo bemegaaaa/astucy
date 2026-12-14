@@ -107,8 +107,7 @@ pub struct Session {
 }
 
 fn base_dir() -> Result<PathBuf, String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA não definido".to_string())?;
-    let dir = std::path::Path::new(&appdata).join("com.astucy.launcher");
+    let dir = crate::engine::config_base_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("criar pasta do launcher: {e}"))?;
     Ok(dir)
 }
@@ -142,6 +141,11 @@ fn save_store(store: &Store) -> Result<(), String> {
 fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
