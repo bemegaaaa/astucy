@@ -12,7 +12,7 @@ Requires:       mesa-libEGL
 Requires:       vulkan-loader
 Requires:       alsa-lib
 Requires:       libxkbcommon
-Requires:       wayland-libs-client
+Requires:       libwayland-client
 Requires:       systemd-libs
 
 %description
