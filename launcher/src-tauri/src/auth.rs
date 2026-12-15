@@ -109,6 +109,11 @@ pub struct Session {
 fn base_dir() -> Result<PathBuf, String> {
     let dir = crate::engine::config_base_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("criar pasta do launcher: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     Ok(dir)
 }
 
@@ -300,6 +305,7 @@ fn dpapi(_data: &[u8], _protect: bool) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(windows)]
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -328,10 +334,18 @@ fn seal(secret: &str) -> String {
     if secret.is_empty() {
         return String::new();
     }
-    match dpapi(secret.as_bytes(), true) {
-        Some(b) => format!("dpapi:{}", hex_encode(&b)),
-        // fail-closed: sem DPAPI o token NAO vai para o disco em claro.
-        None => String::new(),
+    #[cfg(windows)]
+    {
+        match dpapi(secret.as_bytes(), true) {
+            Some(b) => format!("dpapi:{}", hex_encode(&b)),
+            // fail-closed: sem DPAPI o token NAO vai para o disco em claro.
+            None => String::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // No Linux, accounts.json já é gravado com permissão 0600 dentro de 0700.
+        format!("plain:{secret}")
     }
 }
 
