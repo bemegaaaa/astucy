@@ -40,7 +40,11 @@ mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 cp dist/Astucy-Launcher-linux-x64 "$RPM_TOP/SOURCES/astucy-launcher"
 cp dist/horizon-client-linux-x64 "$RPM_TOP/SOURCES/horizon-client"
 cp dist/horizon-prepare-linux-x64 "$RPM_TOP/SOURCES/horizon-prepare"
-tar -czf "$RPM_TOP/SOURCES/horizon-prepare-data.tar.gz" -C horizon research-lock.json exporters mods/horizon/src/test/java
+PREP_PATHS=(research-lock.json mods/horizon/src/test/java)
+if [[ -d horizon/exporters ]]; then
+  PREP_PATHS+=(exporters)
+fi
+tar -czf "$RPM_TOP/SOURCES/horizon-prepare-data.tar.gz" -C horizon "${PREP_PATHS[@]}"
 cp packaging/fedora/astucy.desktop "$RPM_TOP/SOURCES/astucy.desktop"
 cp launcher/src-tauri/icons/128x128@2x.png "$RPM_TOP/SOURCES/astucy.png"
 

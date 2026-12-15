@@ -1713,7 +1713,7 @@ fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
     #[cfg(not(windows))]
     {
         return Err(format!(
-            "Java {major} não encontrado. No Fedora, instale com: sudo dnf install java-{major}-openjdk"
+            "Java {major} não encontrado. No Fedora, instale com: sudo dnf install java-{major}-openjdk-devel"
         ));
     }
     #[cfg(windows)]
