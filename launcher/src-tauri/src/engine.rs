@@ -1266,15 +1266,41 @@ fn launch_horizon_rust(
         ensure_version(app, "26.3")?;
     }
 
+fn prepare_root_dir(dist: &Path, h_root: &Path) -> PathBuf {
+    if dist.starts_with(h_root) && dist.join("research-lock.json").is_file() {
+        return dist.to_path_buf();
+    }
+    let prep_root = h_root.join("prepare-root");
+    let _ = std::fs::create_dir_all(&prep_root);
+    for entry in ["research-lock.json", "exporters", "mods"] {
+        let src = dist.join(entry);
+        let dst = prep_root.join(entry);
+        if src.exists() && !dst.exists() {
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+            #[cfg(windows)]
+            if src.is_file() {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    prep_root
+}
+
     // 2. Verificar se o bundle de recursos do Horizon já está pronto
     let prepare_exe = dist.join(HORIZON_PREPARE_BIN);
+    let prep_root = prepare_root_dir(&dist, &h_root);
     let check_ok = ready_fast
         || (res_dir.join("horizon-resources.json").exists()
             && {
                 let mut chk = std::process::Command::new(&prepare_exe);
-                chk.args(["--check", "--output"])
+                chk.args(["--check", "--root"])
+                    .arg(&prep_root)
+                    .arg("--output")
                     .arg(&res_dir)
-                    .current_dir(&dist)
+                    .current_dir(&prep_root)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
                 silence_cmd(&mut chk)
@@ -1323,6 +1349,8 @@ fn launch_horizon_rust(
         let mut prep_cmd = std::process::Command::new(&prepare_exe);
         prep_cmd
             .arg("--prepare")
+            .arg("--root")
+            .arg(&prep_root)
             .arg("--minecraft-dir")
             .arg(&p.mc)
             .arg("--server-jar")
@@ -1332,7 +1360,7 @@ fn launch_horizon_rust(
             .arg("--complete")
             .arg("--progress")
             .arg("json")
-            .current_dir(&dist)
+            .current_dir(&prep_root)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         silence_cmd(&mut prep_cmd);
@@ -1345,6 +1373,14 @@ fn launch_horizon_rust(
             .map_err(|e| fail(app, &format!("horizon-prepare: {e}")))?;
 
         let mut last_err = String::new();
+        let stderr_handle = prep_child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut s = String::new();
+                let _ = std::io::BufReader::new(err_pipe).read_to_string(&mut s);
+                s
+            })
+        });
         if let Some(out) = prep_child.stdout.take() {
             use std::io::{BufRead, BufReader};
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -1361,9 +1397,15 @@ fn launch_horizon_rust(
         let status = prep_child
             .wait()
             .map_err(|e| fail(app, &format!("horizon-prepare wait: {e}")))?;
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         if !status.success() {
             let detail = if !last_err.is_empty() {
                 last_err
+            } else if !stderr_text.is_empty() {
+                stderr_text
             } else {
                 format!("código {status}")
             };

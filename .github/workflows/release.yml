@@ -70,6 +70,14 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
+      - name: Rust cache (fedora)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "fedora-v1"
+          workspaces: |
+            horizon -> target
+            launcher/src-tauri -> target
+
       - name: Build Fedora binaries & RPM
         run: |
           chmod +x scripts/build-fedora.sh
