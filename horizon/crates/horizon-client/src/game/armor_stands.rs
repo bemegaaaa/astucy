@@ -78,6 +78,71 @@ fn layer_color(undyed: Option<u32>, stack: Option<&ItemStack>) -> u32 {
     })
 }
 
+/// ItemsAdder / FancyPants multi-column `leather.png` sheet (`width % 64 == 0`, `width > 64`).
+#[derive(Clone, Debug)]
+struct FancyPantsSheet {
+    columns: u32,
+    frames: u32,
+    /// `0xRRGGBB` dye colour -> `(column_index, tintable)`.
+    entries: HashMap<u32, (u32, bool)>,
+}
+
+impl FancyPantsSheet {
+    fn load(root: &std::path::Path, kind: &str) -> Option<Self> {
+        let path = root.join(format!(
+            "assets/minecraft/textures/entity/equipment/{kind}/leather.png"
+        ));
+        let file = std::fs::File::open(path).ok()?;
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().ok()?;
+        let mut buf = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut buf).ok()?;
+        if info.color_type != png::ColorType::Rgba || info.width <= 64 || info.width % 64 != 0 {
+            return None;
+        }
+        let w = info.width;
+        let h = info.height;
+        if h < 32 {
+            return None;
+        }
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+        if px(0, 1) != [255, 255, 255, 255] || px(7, 7)[3] != 0 {
+            return None;
+        }
+        let columns = w / 64;
+        let frames = (h / 32).max(1);
+        let mut entries = HashMap::new();
+        for col in 1..columns {
+            let key = px(col * 64, 0);
+            if key[3] == 0 {
+                continue;
+            }
+            let rgb = (u32::from(key[0]) << 16) | (u32::from(key[1]) << 8) | u32::from(key[2]);
+            let props = px(col * 64 + 2, 0);
+            let tintable = props[1] == 1;
+            entries.insert(rgb, (col, tintable));
+        }
+        Some(Self {
+            columns,
+            frames,
+            entries,
+        })
+    }
+
+    fn slice_uv(&self, uv: [f32; 4], col: u32) -> [f32; 4] {
+        let u_span = uv[2] - uv[0];
+        let v_span = uv[3] - uv[1];
+        let col_w = u_span / self.columns as f32;
+        let row_h = v_span / self.frames as f32;
+        let u0 = uv[0] + col as f32 * col_w;
+        [u0, uv[1], u0 + col_w, uv[1] + row_h]
+    }
+}
+
 /// Armor stand models and the humanoid layers of every equipment asset.
 pub(super) struct ArmorStandAssets {
     /// Shared (`Arc`) so the GPU path (`mobs::skin`) keeps one stored copy of each.
@@ -89,6 +154,8 @@ pub(super) struct ArmorStandAssets {
     pub player: HashMap<&'static str, Part>,
     /// asset id -> layer kind (humanoid / humanoid_leggings) -> each layer's (texture, undyed colour), in order.
     pub equipment: HashMap<String, HashMap<String, Vec<(String, Option<u32>)>>>,
+    /// FancyPants / ItemsAdder multi-column `leather.png` sheets by layer kind.
+    fancy_leather: HashMap<String, FancyPantsSheet>,
     /// asset id -> `trim_overrides`.
     pub trim_overrides: HashMap<String, Vec<TrimOverride>>,
     pub trims: TrimRegistry,
@@ -123,9 +190,19 @@ impl ArmorStandAssets {
         }
         let mut equipment = HashMap::new();
         let mut trim_overrides = HashMap::new();
-        // EquipmentAssetManager reads every namespace: vanilla's and the content mods'.
-        let namespaces = std::iter::once("minecraft".to_owned())
-            .chain(horizon_client::mod_content::namespaces(root));
+        // EquipmentAssetManager reads every namespace under assets/ (vanilla, content mods, and resource packs).
+        let mut namespaces: Vec<String> = std::fs::read_dir(root.join("assets"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        if !namespaces.iter().any(|n| n == "minecraft") {
+            namespaces.push("minecraft".to_owned());
+        }
+        namespaces.sort();
+        namespaces.dedup();
         for namespace in namespaces {
             let Ok(entries) = std::fs::read_dir(root.join(format!("assets/{namespace}/equipment")))
             else {
@@ -172,12 +249,19 @@ impl ArmorStandAssets {
                 equipment.insert(id, kinds);
             }
         }
+        let mut fancy_leather = HashMap::new();
+        for kind in ["humanoid", "humanoid_leggings"] {
+            if let Some(sheet) = FancyPantsSheet::load(root, kind) {
+                fancy_leather.insert(kind.to_owned(), sheet);
+            }
+        }
         Self {
             main: load("minecraft:armor_stand#main").map(Arc::new),
             small: load("minecraft:armor_stand_small#main").map(Arc::new),
             layers,
             player,
             equipment,
+            fancy_leather,
             trim_overrides,
             trims: TrimRegistry::load(root),
             root: root.to_owned(),
@@ -187,6 +271,7 @@ impl ArmorStandAssets {
     pub fn reload_trims(&mut self, root: &std::path::Path) {
         let fresh = Self::load(root, None);
         self.equipment = fresh.equipment;
+        self.fancy_leather = fresh.fancy_leather;
         self.trim_overrides = fresh.trim_overrides;
         self.trims = fresh.trims;
         self.root = fresh.root;
@@ -326,6 +411,19 @@ impl Game<'_> {
                     tex.ends_with("_overlay")
                         && cit_armor::worn_layer_sprite(cit, &asset, kind, tex).is_some()
                 });
+            let fancy_match = if cit.is_none()
+                && (asset == "minecraft:leather" || asset == "leather")
+                && let Some(sheet) = assets.fancy_leather.get(kind)
+            {
+                let dyed_rgb = stack
+                    .and_then(|s| s.data())
+                    .and_then(|d| d.dyed_color)
+                    .map(|c| c as u32 & 0xFF_FFFF);
+                let found = dyed_rgb.and_then(|rgb| sheet.entries.get(&rgb).copied());
+                Some((sheet, found))
+            } else {
+                None
+            };
             for (i, (texture, undyed)) in layers.iter().enumerate() {
                 let is_overlay = texture.ends_with("_overlay");
                 let cit_overrides_layer =
@@ -333,14 +431,32 @@ impl Game<'_> {
                 if cit.is_some() && is_overlay && !cit_overrides_layer {
                     continue;
                 }
-                let Some(uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
+                if fancy_match.as_ref().is_some_and(|(_, f)| f.is_some()) && is_overlay {
+                    continue;
+                }
+                let Some(mut uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
                     continue;
                 };
-                let color = if cit_overrides_layer && !is_overlay && !cit_has_overlay {
+                let mut color = if cit_overrides_layer && !is_overlay && !cit_has_overlay {
                     0xFFFF_FFFF
                 } else {
                     layer_color(*undyed, stack)
                 };
+                if let Some((sheet, found)) = &fancy_match
+                    && !is_overlay
+                {
+                    match found {
+                        Some((col, tintable)) => {
+                            uv = sheet.slice_uv(uv, *col);
+                            if !*tintable {
+                                color = 0xFFFF_FFFF;
+                            }
+                        }
+                        None => {
+                            uv = sheet.slice_uv(uv, 0);
+                        }
+                    }
+                }
                 out.push((part, uv, color, if i == 0 { overlay } else { 0 }, false));
                 // The layer's OptiFine emissive overlay, full bright without the glint.
                 if let Some(g) = emissive

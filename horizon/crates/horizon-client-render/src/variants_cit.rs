@@ -141,31 +141,39 @@ fn resolve_asset(
     prefix: &str,
     model_id: &str,
 ) -> (Option<String>, Option<String>) {
-    let (ns, raw_id) = match model_id.trim().split_once(':') {
-        Some((ns, p)) => (ns, p.to_owned()),
-        None => (default_ns, format!("{prefix}{}", model_id.trim())),
+    let (explicit_ns, raw_id) = match model_id.trim().split_once(':') {
+        Some((ns, p)) => (Some(ns), p.to_owned()),
+        None => (None, format!("{prefix}{}", model_id.trim())),
     };
     let stem = raw_id
         .trim_start_matches('/')
         .trim_end_matches(".json")
         .trim_end_matches(".png");
 
-    let model_candidates = [
-        format!("assets/{ns}/models/item/{stem}.json"),
-        format!("assets/{ns}/models/{stem}.json"),
-    ];
-    for c in model_candidates {
-        if root.join(&c).is_file() {
-            return (Some(c), None);
+    let namespaces: Vec<&str> = match explicit_ns {
+        Some(ns) => vec![ns],
+        None if default_ns == "minecraft" => vec!["minecraft"],
+        None => vec!["minecraft", default_ns],
+    };
+
+    for ns in &namespaces {
+        for c in [
+            format!("assets/{ns}/models/item/{stem}.json"),
+            format!("assets/{ns}/models/{stem}.json"),
+        ] {
+            if root.join(&c).is_file() {
+                return (Some(c), None);
+            }
         }
     }
-    let tex_candidates = [
-        format!("assets/{ns}/textures/item/{stem}.png"),
-        format!("assets/{ns}/textures/{stem}.png"),
-    ];
-    for c in tex_candidates {
-        if root.join(&c).is_file() {
-            return (None, Some(c));
+    for ns in &namespaces {
+        for c in [
+            format!("assets/{ns}/textures/item/{stem}.png"),
+            format!("assets/{ns}/textures/{stem}.png"),
+        ] {
+            if root.join(&c).is_file() {
+                return (None, Some(c));
+            }
         }
     }
     (None, None)
@@ -201,16 +209,25 @@ fn parse_module(root: &Path, rel_path: &str, val: &Value, out: &mut Vec<Rule>) {
         .get("modelPrefix")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let context = val.get("context").and_then(Value::as_str).unwrap_or("item");
     let mod_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     let params = val.get("parameters").unwrap_or(&Value::Null);
 
-    match mod_type {
-        "predicates" => parse_predicates(root, rel_path, default_ns, prefix, &items, params, out),
-        "stored_enchantment" | "stored_entchantment" | "enchantment" => {
+    match (context, mod_type) {
+        (_, "predicates") => {
+            parse_predicates(root, rel_path, default_ns, prefix, &items, params, out);
+        }
+        (_, "stored_enchantment" | "stored_entchantment" | "enchantment") => {
             parse_enchantment_module(root, rel_path, default_ns, prefix, &items, params, out);
         }
-        "component_data" => {
+        (_, "component_data") => {
             parse_component_data_module(root, rel_path, default_ns, prefix, &items, params, out);
+        }
+        ("equippable", "durability") => {
+            parse_equippable_durability(root, rel_path, default_ns, prefix, &items, params, out);
+        }
+        (_, "durability") => {
+            parse_item_durability(root, rel_path, default_ns, prefix, &items, params, out);
         }
         _ => {}
     }
@@ -529,6 +546,261 @@ fn parse_component_data_module(
     }
 }
 
+fn armor_materials(items: &[String]) -> Vec<String> {
+    let mut mats = Vec::new();
+    for item in items {
+        let name = item.rsplit_once(':').map_or(item.as_str(), |(_, p)| p);
+        let mat = name
+            .strip_suffix("_helmet")
+            .or_else(|| name.strip_suffix("_chestplate"))
+            .or_else(|| name.strip_suffix("_leggings"))
+            .or_else(|| name.strip_suffix("_boots"));
+        let Some(mat) = mat else {
+            continue;
+        };
+        let normalized = match mat {
+            "golden" => "gold",
+            other => other,
+        };
+        if !mats.iter().any(|m| m == normalized) {
+            mats.push(normalized.to_owned());
+        }
+    }
+    mats
+}
+
+fn resolve_equipment_layer_png(root: &Path, layer_tex: &str, folder: &str) -> Option<String> {
+    let (ns, name) = match layer_tex.trim().split_once(':') {
+        Some((ns, n)) => (ns, n),
+        None => ("minecraft", layer_tex.trim()),
+    };
+    let rel = format!("assets/{ns}/textures/entity/equipment/{folder}/{name}.png");
+    root.join(&rel).is_file().then_some(rel)
+}
+
+fn durability_damage_ranges(thresholds: &[u32], scale: f64) -> Vec<(i32, i32)> {
+    thresholds
+        .iter()
+        .enumerate()
+        .map(|(idx, &threshold)| {
+            let lo = ((1.0 - (f64::from(threshold) / scale)) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as i32;
+            let hi = if idx == 0 {
+                100
+            } else {
+                let prev = thresholds[idx - 1];
+                let prev_pct = ((1.0 - (f64::from(prev) / scale)) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as i32;
+                (prev_pct - 1).max(lo)
+            };
+            (lo, hi)
+        })
+        .collect()
+}
+
+fn parse_equippable_durability(
+    root: &Path,
+    rel_path: &str,
+    default_ns: &str,
+    prefix: &str,
+    items: &[String],
+    params: &Value,
+    out: &mut Vec<Rule>,
+) {
+    let materials = armor_materials(items);
+    if materials.is_empty() {
+        return;
+    }
+    let scale = params
+        .get("scale")
+        .and_then(Value::as_f64)
+        .unwrap_or(100.0)
+        .max(1.0);
+    let (explicit_ns, raw_prefix) = match prefix.split_once(':') {
+        Some((ns, p)) => (Some(ns), p.trim_start_matches('/')),
+        None => (None, prefix.trim_start_matches('/')),
+    };
+    let namespaces: Vec<&str> = match explicit_ns {
+        Some(ns) => vec![ns],
+        None if default_ns == "minecraft" => vec!["minecraft"],
+        None => vec!["minecraft", default_ns],
+    };
+
+    let mut found: BTreeMap<u32, std::path::PathBuf> = BTreeMap::new();
+    for ns in namespaces {
+        let eq_dir = root.join(format!("assets/{ns}/equipment"));
+        let Ok(entries) = fs::read_dir(&eq_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(num_str) = stem.strip_prefix(raw_prefix) else {
+                continue;
+            };
+            if let Ok(n) = num_str.parse::<u32>() {
+                found.entry(n).or_insert(path);
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+
+    let entries: Vec<(u32, std::path::PathBuf)> = found.into_iter().collect();
+    let thresholds: Vec<u32> = entries.iter().map(|(t, _)| *t).collect();
+    let ranges = durability_damage_ranges(&thresholds, scale);
+
+    for (idx, ((_threshold, eq_path), (lo, hi))) in
+        entries.into_iter().zip(ranges).enumerate()
+    {
+        let Ok(raw) = fs::read_to_string(&eq_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let hum_tex = val["layers"]["humanoid"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|l| l["texture"].as_str())
+            .and_then(|t| resolve_equipment_layer_png(root, t, "humanoid"));
+        let leg_tex = val["layers"]["humanoid_leggings"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|l| l["texture"].as_str())
+            .and_then(|t| resolve_equipment_layer_png(root, t, "humanoid_leggings"));
+
+        if hum_tex.is_none() && leg_tex.is_none() {
+            continue;
+        }
+
+        let mut textures = Vec::new();
+        for mat in &materials {
+            if let Some(ref tex) = hum_tex {
+                textures.push((format!("{mat}_layer_1"), tex.clone()));
+            }
+            if let Some(ref tex) = leg_tex {
+                textures.push((format!("{mat}_layer_2"), tex.clone()));
+            }
+        }
+        out.push(Rule {
+            path: format!("{rel_path}#{idx:04}"),
+            kind: Kind::Armor,
+            weight: 100 + (thresholds.len() - idx) as i32,
+            items: items.to_vec(),
+            stack_size: None,
+            damage: Some(Damage {
+                ranges: RangeList(vec![(lo, hi)]),
+                percent: true,
+                mask: None,
+            }),
+            hand: Hand::Any,
+            enchantments: Vec::new(),
+            enchantment_levels: None,
+            components: Vec::new(),
+            texture: None,
+            textures,
+            model: None,
+            models: Vec::new(),
+            glint: Glint::default(),
+        });
+    }
+}
+
+fn parse_item_durability(
+    root: &Path,
+    rel_path: &str,
+    default_ns: &str,
+    prefix: &str,
+    items: &[String],
+    params: &Value,
+    out: &mut Vec<Rule>,
+) {
+    let scale = params
+        .get("scale")
+        .and_then(Value::as_f64)
+        .unwrap_or(100.0)
+        .max(1.0);
+    let (explicit_ns, raw_prefix) = match prefix.split_once(':') {
+        Some((ns, p)) => (Some(ns), p.trim_start_matches('/')),
+        None => (None, prefix.trim_start_matches('/')),
+    };
+    let namespaces: Vec<&str> = match explicit_ns {
+        Some(ns) => vec![ns],
+        None if default_ns == "minecraft" => vec!["minecraft"],
+        None => vec!["minecraft", default_ns],
+    };
+
+    let mut found: BTreeMap<u32, (Option<String>, Option<String>)> = BTreeMap::new();
+    for ns in namespaces {
+        let model_dir = root.join(format!("assets/{ns}/models/item"));
+        if let Ok(entries) = fs::read_dir(&model_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension().is_some_and(|x| x == "json")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && let Some(num_str) = stem.strip_prefix(raw_prefix)
+                    && let Ok(n) = num_str.parse::<u32>()
+                {
+                    let rel = format!("assets/{ns}/models/item/{stem}.json");
+                    found.entry(n).or_default().0 = Some(rel);
+                }
+            }
+        }
+        let tex_dir = root.join(format!("assets/{ns}/textures/item"));
+        if let Ok(entries) = fs::read_dir(&tex_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension().is_some_and(|x| x == "png")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && let Some(num_str) = stem.strip_prefix(raw_prefix)
+                    && let Ok(n) = num_str.parse::<u32>()
+                {
+                    let rel = format!("assets/{ns}/textures/item/{stem}.png");
+                    found.entry(n).or_default().1 = Some(rel);
+                }
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+
+    let entries: Vec<(u32, (Option<String>, Option<String>))> = found.into_iter().collect();
+    let thresholds: Vec<u32> = entries.iter().map(|(t, _)| *t).collect();
+    let ranges = durability_damage_ranges(&thresholds, scale);
+
+    for (idx, ((_threshold, (m, t)), (lo, hi))) in
+        entries.into_iter().zip(ranges).enumerate()
+    {
+        let tex = if m.is_some() { None } else { t };
+        let mut rule = base_rule(format!("{rel_path}#{idx:04}"), items.to_vec(), m, tex);
+        rule.weight = 100 + (thresholds.len() - idx) as i32;
+        rule.damage = Some(Damage {
+            ranges: RangeList(vec![(lo, hi)]),
+            percent: true,
+            mask: None,
+        });
+        out.push(rule);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,6 +920,80 @@ mod tests {
 
         let plain = ItemStack::new("minecraft:diamond_sword", 1);
         assert!(cit.select(Kind::Item, &plain, Hand::Main, 1561).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_equippable_durability_rules() {
+        let root = temp_root("eq_dur");
+        let vcit = root.join("assets/t7cw9md/variants-cit/modules");
+        let eq_dir = root.join("assets/minecraft/equipment");
+        let hum_dir = root.join("assets/minecraft/textures/entity/equipment/humanoid");
+        let leg_dir = root.join("assets/minecraft/textures/entity/equipment/humanoid_leggings");
+        fs::create_dir_all(&vcit).unwrap();
+        fs::create_dir_all(&eq_dir).unwrap();
+        fs::create_dir_all(&hum_dir).unwrap();
+        fs::create_dir_all(&leg_dir).unwrap();
+
+        for tex in ["5aeazy", "3lbx46", "netherite"] {
+            fs::write(hum_dir.join(format!("{tex}.png")), b"png").unwrap();
+            fs::write(leg_dir.join(format!("{tex}.png")), b"png").unwrap();
+        }
+        fs::write(
+            eq_dir.join("xnyc869.json"),
+            r#"{"layers":{"humanoid":[{"texture":"minecraft:5aeazy"}],"humanoid_leggings":[{"texture":"minecraft:5aeazy"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            eq_dir.join("xnyc879.json"),
+            r#"{"layers":{"humanoid":[{"texture":"minecraft:3lbx46"}],"humanoid_leggings":[{"texture":"minecraft:3lbx46"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            eq_dir.join("xnyc8100.json"),
+            r#"{"layers":{"humanoid":[{"texture":"minecraft:netherite"}],"humanoid_leggings":[{"texture":"minecraft:netherite"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            vcit.join("s6o316.json"),
+            r#"{"context":"equippable","type":"durability","items":["minecraft:netherite_chestplate","minecraft:netherite_leggings"],"modelPrefix":"xnyc8","parameters":{"scale":100}}"#,
+        )
+        .unwrap();
+
+        let rules = load_rules(&root);
+        assert_eq!(rules.len(), 3);
+        let sprites = crate::cit_armor::armor_sprites(&rules);
+        assert!(sprites.contains("minecraft:entity/equipment/humanoid/5aeazy"));
+        assert!(sprites.contains("minecraft:entity/equipment/humanoid/3lbx46"));
+
+        let cit = CitRules::new(rules);
+        let mut chest_75 = ItemStack::new("minecraft:netherite_chestplate", 1);
+        chest_75.damage = 148; // ~25% damage = 75% durability on 592 max_damage
+        let idx75 = cit.select(Kind::Armor, &chest_75, Hand::Main, 592).unwrap();
+        assert_eq!(
+            crate::cit_armor::layer_sprite(&cit.rules[idx75], "minecraft:netherite", false, false)
+                .as_deref(),
+            Some("entity/equipment/humanoid/3lbx46")
+        );
+
+        let mut chest_66 = ItemStack::new("minecraft:netherite_chestplate", 1);
+        chest_66.damage = 201; // ~34% damage = 66% durability
+        let idx66 = cit.select(Kind::Armor, &chest_66, Hand::Main, 592).unwrap();
+        assert_eq!(
+            crate::cit_armor::layer_sprite(&cit.rules[idx66], "minecraft:netherite", false, false)
+                .as_deref(),
+            Some("entity/equipment/humanoid/5aeazy")
+        );
+
+        let mut chest_95 = ItemStack::new("minecraft:netherite_chestplate", 1);
+        chest_95.damage = 30; // ~5% damage = 95% durability
+        let idx95 = cit.select(Kind::Armor, &chest_95, Hand::Main, 592).unwrap();
+        assert_eq!(
+            crate::cit_armor::layer_sprite(&cit.rules[idx95], "minecraft:netherite", false, false)
+                .as_deref(),
+            Some("entity/equipment/humanoid/netherite")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

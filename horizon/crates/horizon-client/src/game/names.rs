@@ -441,10 +441,17 @@ impl Game<'_> {
                     let max_d = f64::from(16.0 + ht.level * 48.0);
                     (distance_sqr < max_d * max_d).then(|| {
                         let max_hp = m.kind.max_health.max(m.health).max(1.0);
+                        let absorption = if is_own {
+                            self.player
+                                .as_ref()
+                                .map_or(m.absorption, |p| p.health.absorption())
+                        } else {
+                            m.absorption
+                        };
                         format_health_indicator(
                             m.health.max(0.0),
                             max_hp,
-                            m.absorption.max(0.0),
+                            absorption.max(0.0),
                             ht.show_prefix,
                             ht.bg,
                         )
