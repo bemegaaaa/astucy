@@ -36,6 +36,7 @@ pub fn load_rules(root: &Path) -> Vec<Rule> {
             rule
         })
         .collect();
+    rules.extend(crate::variants_cit::load_rules(root));
     rules.sort_by(Rule::priority);
     rules
 }

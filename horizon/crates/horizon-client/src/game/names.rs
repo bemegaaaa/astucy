@@ -114,6 +114,72 @@ impl NameTagLayouts {
     }
 }
 
+fn format_health_indicator(
+    hp: f32,
+    max_hp: f32,
+    absorption: f32,
+    hearts_mode: bool,
+    show_number: bool,
+) -> String {
+    let mut s = String::new();
+    let ratio = (hp / max_hp.max(1.0)).clamp(0.0, 1.0);
+    if hearts_mode {
+        let total_hearts = if max_hp <= 20.0 {
+            ((max_hp / 2.0).ceil() as usize).clamp(1, 10)
+        } else {
+            10
+        };
+        let hp_per_heart = max_hp / total_hearts as f32;
+        let filled_halves = ((hp / (hp_per_heart * 0.5)).round() as usize).min(total_hearts * 2);
+        let full = filled_halves / 2;
+        let half = filled_halves % 2;
+        let empty = total_hearts.saturating_sub(full + half);
+        if full > 0 {
+            s.push_str("§c");
+            for _ in 0..full {
+                s.push('♥');
+            }
+        }
+        if half > 0 {
+            s.push_str("§6♥");
+        }
+        if empty > 0 {
+            s.push_str("§8");
+            for _ in 0..empty {
+                s.push('♥');
+            }
+        }
+        let abs_hearts = ((absorption / 2.0).ceil() as usize).min(10);
+        if abs_hearts > 0 {
+            s.push_str("§e");
+            for _ in 0..abs_hearts {
+                s.push('♥');
+            }
+        }
+        if max_hp > 20.0 {
+            s.push_str(&format!(" §f{hp:.0}/{max_hp:.0}"));
+        } else if show_number {
+            s.push_str(&format!(" §f{hp:.1}"));
+            if absorption >= 0.5 {
+                s.push_str(&format!(" §e+{absorption:.1}"));
+            }
+        }
+    } else {
+        let color = if ratio > 0.6 {
+            "§a"
+        } else if ratio > 0.3 {
+            "§e"
+        } else {
+            "§c"
+        };
+        s.push_str(&format!("{color}{hp:.1}§7/{max_hp:.0} §c♥"));
+        if absorption >= 0.5 {
+            s.push_str(&format!(" §e+{absorption:.1}"));
+        }
+    }
+    s
+}
+
 impl Game<'_> {
     /// A named name tag names the mob under the crosshair.
     pub(super) fn name_mob(&mut self, index: usize) -> bool {
@@ -360,6 +426,30 @@ impl Game<'_> {
                 .flatten()
                 .map(|tag| horizon_client::entity_nbt::name_text(&tag).resolve_legacy());
             let is_own = Some(m.id) == own;
+            let health_line = self
+                .pvp
+                .astucy
+                .find("healthtag")
+                .filter(|ht| ht.enabled)
+                .filter(|_| {
+                    m.alive()
+                        && m.health > 0.0
+                        && !invisible
+                        && !(is_own && self.camera_type.first_person())
+                })
+                .and_then(|ht| {
+                    let max_d = f64::from(16.0 + ht.level * 48.0);
+                    (distance_sqr < max_d * max_d).then(|| {
+                        let max_hp = m.kind.max_health.max(m.health).max(1.0);
+                        format_health_indicator(
+                            m.health.max(0.0),
+                            max_hp,
+                            m.absorption.max(0.0),
+                            ht.show_prefix,
+                            ht.bg,
+                        )
+                    })
+                });
             let name_shown = sb::name_shown(team, viewer, view)
                 && (!is_own || !view.is_vehicle)
                 && (player || m.name_visible || Some(m.id) == target)
@@ -380,7 +470,19 @@ impl Game<'_> {
                 );
             }
             if !visible {
+                let mut hidden_lines = Vec::new();
                 if let Some(text) = description {
+                    hidden_lines.push((text, 0.0));
+                }
+                if let Some(hp_text) = health_line {
+                    let y = if hidden_lines.is_empty() {
+                        0.0
+                    } else {
+                        f64::from(9.0f32 * 1.15 * 0.025)
+                    };
+                    hidden_lines.push((Text::literal(&hp_text).resolve_legacy(), y));
+                }
+                if !hidden_lines.is_empty() {
                     let l = self.world.light(
                         m.position.x.floor() as i32,
                         (m.position.y + f64::from(m.height())).floor() as i32,
@@ -388,7 +490,7 @@ impl Game<'_> {
                     );
                     tags.push(NameTag {
                         at: p,
-                        lines: vec![(text, 0.0)],
+                        lines: hidden_lines,
                         light: l,
                         discrete,
                         marks: Marks::default(),
@@ -429,43 +531,9 @@ impl Game<'_> {
                 lines.push((score.resolve_legacy(), 0.0));
                 lift = f64::from(9.0f32 * 1.15 * 0.025);
             }
-            if player
-                && Some(m.id) != own
-                && let Some(ht) = self.pvp.astucy.find("healthtag")
-                && ht.enabled
-            {
-                let max_d = f64::from(16.0 + ht.level * 48.0);
-                if distance_sqr < max_d * max_d {
-                    let hp = m.health.max(0.0);
-                    let mut s = String::new();
-                    if ht.show_prefix {
-                        let full = ((hp / 2.0).floor() as usize).min(10);
-                        let half = (hp - (full as f32 * 2.0)) >= 0.9 && full < 10;
-                        let empty = 10usize.saturating_sub(full + usize::from(half));
-                        if full > 0 {
-                            s.push_str("§c");
-                            for _ in 0..full {
-                                s.push('♥');
-                            }
-                        }
-                        if half {
-                            s.push_str("§6♥");
-                        }
-                        if empty > 0 {
-                            s.push_str("§8");
-                            for _ in 0..empty {
-                                s.push('♥');
-                            }
-                        }
-                        if ht.bg {
-                            s.push_str(&format!(" §f{hp:.1}"));
-                        }
-                    } else {
-                        s.push_str(&format!("§c{hp:.1} ♥"));
-                    }
-                    lines.push((Text::literal(&s).resolve_legacy(), lift));
-                    lift += f64::from(9.0f32 * 1.15 * 0.025);
-                }
+            if let Some(hp_text) = health_line {
+                lines.push((Text::literal(&hp_text).resolve_legacy(), lift));
+                lift += f64::from(9.0f32 * 1.15 * 0.025);
             }
             lines.push((shown, lift));
             let l = self.world.light(

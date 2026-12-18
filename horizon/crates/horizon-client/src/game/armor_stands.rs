@@ -183,9 +183,10 @@ impl ArmorStandAssets {
             root: root.to_owned(),
         }
     }
-    /// Trim data of reloaded resources (the models stay).
+    /// Trim and equipment data of reloaded resources (the models stay).
     pub fn reload_trims(&mut self, root: &std::path::Path) {
         let fresh = Self::load(root, None);
+        self.equipment = fresh.equipment;
         self.trim_overrides = fresh.trim_overrides;
         self.trims = fresh.trims;
         self.root = fresh.root;
@@ -320,11 +321,26 @@ impl Game<'_> {
             // Every layer of the asset, the leather overlay too, then the
             // trim layer over the armour.
             let cit = stack.and_then(|s| self.cit_worn_rule(Kind::Armor, s));
+            let cit_has_overlay = cit.is_some()
+                && layers.iter().any(|(tex, _)| {
+                    tex.ends_with("_overlay")
+                        && cit_armor::worn_layer_sprite(cit, &asset, kind, tex).is_some()
+                });
             for (i, (texture, undyed)) in layers.iter().enumerate() {
+                let is_overlay = texture.ends_with("_overlay");
+                let cit_overrides_layer =
+                    cit.is_some() && cit_armor::worn_layer_sprite(cit, &asset, kind, texture).is_some();
+                if cit.is_some() && is_overlay && !cit_overrides_layer {
+                    continue;
+                }
                 let Some(uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
                     continue;
                 };
-                let color = layer_color(*undyed, stack);
+                let color = if cit_overrides_layer && !is_overlay && !cit_has_overlay {
+                    0xFFFF_FFFF
+                } else {
+                    layer_color(*undyed, stack)
+                };
                 out.push((part, uv, color, if i == 0 { overlay } else { 0 }, false));
                 // The layer's OptiFine emissive overlay, full bright without the glint.
                 if let Some(g) = emissive

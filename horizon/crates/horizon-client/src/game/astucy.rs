@@ -419,7 +419,7 @@ fn build_default_modules() -> Vec<AstucyMod> {
         AstucyMod::new("health", "Health", "HP + absorption", Combat, true, true, [0.012, 0.414]),
         AstucyMod::new("hunger", "Hunger", "Food + saturation", Combat, true, true, [0.012, 0.452]),
         AstucyMod::new("combo", "Combo Counter", "Consecutive hits", Combat, true, true, [0.012, 0.490]),
-        AstucyMod::new("healthtag", "Player Health", "Overhead HP tag", Combat, false, true, [0.5, 0.5]),
+        AstucyMod::new("healthtag", "Health Indicators", "Hearts & HP above players & mobs", Combat, false, true, [0.5, 0.5]),
         AstucyMod::new("pack", "Pack", "Active pack name", Info, true, true, [0.012, 0.376]),
         AstucyMod::new("target", "Target HUD", "Aimed target HUD", Combat, true, true, [0.845, 0.280]),
         AstucyMod::new("armordur", "Armor Durability", "Piece durability", Combat, true, true, [0.845, 0.340]),
@@ -441,8 +441,8 @@ fn build_default_modules() -> Vec<AstucyMod> {
         AstucyMod::new("nametags", "NameTags", "3rd-person own tag, nick hider & custom nick", Visuals, false, true, [0.500, 0.500]),
     ];
 
-    // Preset padrão: Auto Sprint, FPS, Ping, CPS, CIT e NameTags ativos (+ 1.8.9 Combat apenas no modo 1.8.9)
-    for id in ["sprint", "fps", "ping", "cps", "cit", "nametags"] {
+    // Preset padrão: Auto Sprint, FPS, Ping, CPS, CIT, NameTags e Health Indicators ativos (+ 1.8.9 Combat apenas no modo 1.8.9)
+    for id in ["sprint", "fps", "ping", "cps", "cit", "nametags", "healthtag"] {
         if let Some(m) = list.iter_mut().find(|m| m.id == id) {
             m.enabled = true;
         }

@@ -1,0 +1,654 @@
+//! Variants-CIT (`Estecka/mc-Variants-CIT`) JSON module loader.
+//!
+//! Scans `assets/<ns>/variants-cit/**/*.json` (and `variants_cit/`) and compiles
+//! `predicates`, `stored_enchantment` (`stored_entchantment`), `enchantment`, and
+//! `component_data` modules into `horizon_optifine::cit::Rule` entries so they
+//! share the same atlas, baking, and rendering pipeline as OptiFine CIT.
+
+use horizon_optifine::cit::{
+    ComponentTest, Damage, Glint, Hand, Kind, Literal, Rule, Source, ValueTest,
+};
+use horizon_optifine::matchers::{Name, RangeList, namespaced};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+/// Load all Variants-CIT rules under `root/assets/<ns>/(variants-cit|variants_cit)/**/*.json`.
+pub fn load_rules(root: &Path) -> Vec<Rule> {
+    let assets_dir = root.join("assets");
+    let Ok(namespaces) = fs::read_dir(&assets_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in namespaces.flatten() {
+        let ns_path = entry.path();
+        if !ns_path.is_dir() {
+            continue;
+        }
+        let Some(ns) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        for folder in ["variants-cit", "variants_cit"] {
+            let dir = ns_path.join(folder);
+            if dir.is_dir() {
+                collect_json(&dir, &format!("assets/{ns}/{folder}"), &mut files);
+            }
+        }
+    }
+    files.sort();
+    let mut rules = Vec::new();
+    for rel_path in files {
+        let Ok(raw) = fs::read_to_string(root.join(&rel_path)) else {
+            continue;
+        };
+        let cleaned = strip_json_comments(&raw);
+        let Ok(val) = serde_json::from_str::<Value>(&cleaned) else {
+            log::warn!("variants-cit: failed to parse {rel_path}");
+            continue;
+        };
+        parse_module(root, &rel_path, &val, &mut rules);
+    }
+    rules
+}
+
+fn collect_json(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let rel = format!("{prefix}/{name}");
+        if path.is_dir() {
+            collect_json(&path, &rel, out);
+        } else if name.ends_with(".json") {
+            out.push(rel);
+        }
+    }
+}
+
+/// Strip `//` line comments and `/* ... */` block comments outside JSON strings.
+fn strip_json_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_items(val: &Value) -> Vec<String> {
+    let raw = val.get("items").or_else(|| val.get("item"));
+    match raw {
+        Some(Value::String(s)) => vec![namespaced(s.trim())],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| namespaced(s.trim())))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn module_namespace(rel_path: &str) -> &str {
+    rel_path
+        .strip_prefix("assets/")
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("minecraft")
+}
+
+/// Resolve a `modelId` (plus optional `modelPrefix`) to `(model_resource, texture_resource)`.
+fn resolve_asset(
+    root: &Path,
+    default_ns: &str,
+    prefix: &str,
+    model_id: &str,
+) -> (Option<String>, Option<String>) {
+    let (ns, raw_id) = match model_id.trim().split_once(':') {
+        Some((ns, p)) => (ns, p.to_owned()),
+        None => (default_ns, format!("{prefix}{}", model_id.trim())),
+    };
+    let stem = raw_id
+        .trim_start_matches('/')
+        .trim_end_matches(".json")
+        .trim_end_matches(".png");
+
+    let model_candidates = [
+        format!("assets/{ns}/models/item/{stem}.json"),
+        format!("assets/{ns}/models/{stem}.json"),
+    ];
+    for c in model_candidates {
+        if root.join(&c).is_file() {
+            return (Some(c), None);
+        }
+    }
+    let tex_candidates = [
+        format!("assets/{ns}/textures/item/{stem}.png"),
+        format!("assets/{ns}/textures/{stem}.png"),
+    ];
+    for c in tex_candidates {
+        if root.join(&c).is_file() {
+            return (None, Some(c));
+        }
+    }
+    (None, None)
+}
+
+fn base_rule(path: String, items: Vec<String>, model: Option<String>, texture: Option<String>) -> Rule {
+    Rule {
+        path,
+        kind: Kind::Item,
+        weight: 100,
+        items,
+        stack_size: None,
+        damage: None,
+        hand: Hand::Any,
+        enchantments: Vec::new(),
+        enchantment_levels: None,
+        components: Vec::new(),
+        texture,
+        textures: Vec::new(),
+        model,
+        models: Vec::new(),
+        glint: Glint::default(),
+    }
+}
+
+fn parse_module(root: &Path, rel_path: &str, val: &Value, out: &mut Vec<Rule>) {
+    let items = parse_items(val);
+    if items.is_empty() {
+        return;
+    }
+    let default_ns = module_namespace(rel_path);
+    let prefix = val
+        .get("modelPrefix")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mod_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+    let params = val.get("parameters").unwrap_or(&Value::Null);
+
+    match mod_type {
+        "predicates" => parse_predicates(root, rel_path, default_ns, prefix, &items, params, out),
+        "stored_enchantment" | "stored_entchantment" | "enchantment" => {
+            parse_enchantment_module(root, rel_path, default_ns, prefix, &items, params, out);
+        }
+        "component_data" => {
+            parse_component_data_module(root, rel_path, default_ns, prefix, &items, params, out);
+        }
+        _ => {}
+    }
+}
+
+fn parse_range(v: &Value) -> Option<RangeList> {
+    if let Some(n) = v.as_i64() {
+        let n = i32::try_from(n).ok()?;
+        return Some(RangeList(vec![(n, n)]));
+    }
+    let obj = v.as_object()?;
+    if let Some(eq) = obj.get("equals").and_then(Value::as_i64) {
+        let n = i32::try_from(eq).ok()?;
+        return Some(RangeList(vec![(n, n)]));
+    }
+    let mut lo = i32::MIN;
+    let mut hi = i32::MAX;
+    if let Some(ge) = obj.get("greater_or_equals").and_then(Value::as_i64) {
+        lo = lo.max(i32::try_from(ge).ok()?);
+    }
+    if let Some(gt) = obj.get("greater").and_then(Value::as_i64) {
+        lo = lo.max(i32::try_from(gt).ok()?.saturating_add(1));
+    }
+    if let Some(le) = obj.get("less_or_equals").and_then(Value::as_i64) {
+        hi = hi.min(i32::try_from(le).ok()?);
+    }
+    if let Some(lt) = obj.get("less").and_then(Value::as_i64) {
+        hi = hi.min(i32::try_from(lt).ok()?.saturating_sub(1));
+    }
+    if lo == i32::MIN && hi == i32::MAX {
+        return None;
+    }
+    Some(RangeList(vec![(lo, hi)]))
+}
+
+fn parse_predicates(
+    root: &Path,
+    rel_path: &str,
+    default_ns: &str,
+    prefix: &str,
+    items: &[String],
+    params: &Value,
+    out: &mut Vec<Rule>,
+) {
+    let Some(preds) = params.get("predicates").and_then(Value::as_array) else {
+        return;
+    };
+    for (idx, entry) in preds.iter().enumerate() {
+        let Some(model_id) = entry.get("modelId").and_then(Value::as_str) else {
+            continue;
+        };
+        let (model, texture) = resolve_asset(root, default_ns, prefix, model_id);
+        if model.is_none() && texture.is_none() {
+            continue;
+        }
+        let mut rule = base_rule(
+            format!("{rel_path}#{idx:04}"),
+            items.to_vec(),
+            model,
+            texture,
+        );
+        if let Some(pre) = entry.get("precondition").and_then(Value::as_object) {
+            for (k, v) in pre {
+                if let Some(ench) = k
+                    .strip_prefix("enchantments.")
+                    .or_else(|| k.strip_prefix("stored_enchantments."))
+                {
+                    rule.enchantments.push(namespaced(ench));
+                    if let Some(r) = parse_range(v) {
+                        rule.enchantment_levels = Some(r);
+                    }
+                } else if k == "damage" {
+                    if let Some(ranges) = parse_range(v) {
+                        rule.damage = Some(Damage {
+                            ranges,
+                            percent: false,
+                            mask: None,
+                        });
+                    }
+                } else if k == "stack_size" || k == "count" {
+                    rule.stack_size = parse_range(v);
+                } else if k == "display_name" || k == "custom_name" {
+                    if let Some(ct) = name_component_test(v) {
+                        rule.components.push(ct);
+                    }
+                } else {
+                    let comp = k.strip_prefix("components.").unwrap_or(k);
+                    let mut segs = comp.split('.');
+                    if let Some(first) = segs.next() {
+                        let path: Vec<String> = segs.map(str::to_owned).collect();
+                        if let Some(vt) = value_test_from_json(v) {
+                            rule.components.push(ComponentTest {
+                                source: Source::Component(namespaced(first)),
+                                path,
+                                value: vt,
+                                negate: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out.push(rule);
+    }
+}
+
+fn name_component_test(v: &Value) -> Option<ComponentTest> {
+    let vt = if let Some(s) = v.as_str() {
+        ValueTest::Text(Name::parse(s)?)
+    } else if let Some(obj) = v.as_object() {
+        if let Some(re) = obj.get("regex").and_then(Value::as_str) {
+            ValueTest::Text(Name::parse(&format!("iregex:{re}"))?)
+        } else if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
+            ValueTest::Text(Name::parse(&format!("ipattern:{pat}"))?)
+        } else if let Some(eq) = obj.get("equals").and_then(Value::as_str) {
+            ValueTest::Text(Name::Exact(eq.to_owned()))
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some(ComponentTest {
+        source: Source::Component("minecraft:custom_name".to_owned()),
+        path: Vec::new(),
+        value: vt,
+        negate: false,
+    })
+}
+
+fn value_test_from_json(v: &Value) -> Option<ValueTest> {
+    if let Some(r) = parse_range(v) {
+        return Some(ValueTest::Range(r));
+    }
+    if let Some(s) = v.as_str() {
+        return Some(ValueTest::Literal(Literal {
+            text: s.to_owned(),
+            int: s.parse().ok(),
+            float: s.parse().ok(),
+        }));
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(ValueTest::Literal(Literal {
+            text: b.to_string(),
+            int: None,
+            float: None,
+        }));
+    }
+    None
+}
+
+/// Discover all variant `(stem, model_opt, tex_opt)` under `modelPrefix` (preferring models over textures).
+fn discover_variants(
+    root: &Path,
+    default_ns: &str,
+    prefix: &str,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let (ns, sub) = match prefix.split_once(':') {
+        Some((ns, p)) => (ns, p.trim_start_matches('/')),
+        None => (default_ns, prefix.trim_start_matches('/')),
+    };
+    let mut map: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let tex_dir = root.join(format!("assets/{ns}/textures/item/{sub}"));
+    if let Ok(entries) = fs::read_dir(&tex_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && p.extension().is_some_and(|x| x == "png")
+            {
+                let rel = format!("assets/{ns}/textures/item/{sub}{stem}.png");
+                map.entry(stem.to_owned()).or_default().1 = Some(rel);
+            }
+        }
+    }
+    let model_dir = root.join(format!("assets/{ns}/models/item/{sub}"));
+    if let Ok(entries) = fs::read_dir(&model_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && p.extension().is_some_and(|x| x == "json")
+            {
+                let rel = format!("assets/{ns}/models/item/{sub}{stem}.json");
+                map.entry(stem.to_owned()).or_default().0 = Some(rel);
+            }
+        }
+    }
+    map.into_iter()
+        .map(|(stem, (m, t))| {
+            let tex = if m.is_some() { None } else { t };
+            (stem, m, tex)
+        })
+        .collect()
+}
+
+fn parse_enchantment_module(
+    root: &Path,
+    rel_path: &str,
+    default_ns: &str,
+    prefix: &str,
+    items: &[String],
+    params: &Value,
+    out: &mut Vec<Rule>,
+) {
+    let sep = params.get("levelSeparator").and_then(Value::as_str);
+    let variants = discover_variants(root, default_ns, prefix);
+    for (idx, (stem, model, texture)) in variants.into_iter().enumerate() {
+        let (ench, level) = if let Some(sep) = sep
+            && let Some((left, right)) = stem.rsplit_once(sep)
+            && let Ok(lvl) = right.parse::<i32>()
+        {
+            (left, Some(lvl))
+        } else {
+            (stem.as_str(), None)
+        };
+        let mut rule = base_rule(
+            format!("{rel_path}#{idx:04}"),
+            items.to_vec(),
+            model,
+            texture,
+        );
+        rule.enchantments.push(namespaced(ench));
+        if let Some(lvl) = level {
+            rule.enchantment_levels = Some(RangeList(vec![(lvl, lvl)]));
+            // Specific-level rules beat generic enchantment rules.
+            rule.weight = 110;
+        }
+        out.push(rule);
+    }
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_component_data_module(
+    root: &Path,
+    rel_path: &str,
+    default_ns: &str,
+    prefix: &str,
+    items: &[String],
+    params: &Value,
+    out: &mut Vec<Rule>,
+) {
+    let prop = params.get("property").and_then(Value::as_str).unwrap_or("");
+    let comp_ty = params
+        .get("componentType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let variants = discover_variants(root, default_ns, prefix);
+    for (idx, (stem, model, texture)) in variants.into_iter().enumerate() {
+        let mut rule = base_rule(
+            format!("{rel_path}#{idx:04}"),
+            items.to_vec(),
+            model,
+            texture,
+        );
+        if prop == "display_name"
+            || matches!(
+                comp_ty,
+                "custom_name" | "minecraft:custom_name" | "item_name" | "minecraft:item_name"
+            )
+        {
+            let words: Vec<String> = stem
+                .split('_')
+                .filter(|w| !w.is_empty())
+                .map(regex_escape)
+                .collect();
+            if words.is_empty() {
+                continue;
+            }
+            let pattern = format!("iregex:.*{}.*", words.join("[_ ]+"));
+            let Some(name) = Name::parse(&pattern) else {
+                continue;
+            };
+            rule.components.push(ComponentTest {
+                source: Source::Component("minecraft:custom_name".to_owned()),
+                path: Vec::new(),
+                value: ValueTest::Text(name),
+                negate: false,
+            });
+            out.push(rule);
+        } else if !comp_ty.is_empty() {
+            let path: Vec<String> = params
+                .get("nbtPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split('.')
+                .map(|s| s.trim_matches(|c| c == '[' || c == ']'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            rule.components.push(ComponentTest {
+                source: Source::Component(namespaced(comp_ty)),
+                path,
+                value: ValueTest::Literal(Literal {
+                    text: namespaced(&stem),
+                    int: stem.parse().ok(),
+                    float: stem.parse().ok(),
+                }),
+                negate: false,
+            });
+            out.push(rule);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cit::CitRules;
+    use horizon_items::items::ItemStack;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("horizon_variants_cit_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_predicates_and_stored_enchantments() {
+        let root = temp_root("pred_ench");
+        let vcit = root.join("assets/minecraft/variants-cit");
+        let tex_trident = root.join("assets/minecraft/textures/item");
+        let tex_books = root.join("assets/minecraft/textures/item/book_cit");
+        fs::create_dir_all(&vcit).unwrap();
+        fs::create_dir_all(&tex_trident).unwrap();
+        fs::create_dir_all(&tex_books).unwrap();
+        fs::write(tex_trident.join("zeus_smite.png"), b"png").unwrap();
+        fs::write(tex_books.join("unbreaking_lvl_2.png"), b"png").unwrap();
+
+        fs::write(
+            vcit.join("trident.json"),
+            r#"{
+                // comment
+                "item": "trident",
+                "type": "predicates",
+                "parameters": {
+                    "predicates": [
+                        {
+                            "modelId": "zeus_smite",
+                            "precondition": {
+                                "enchantments.channeling": { "greater_or_equals": 1 }
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            vcit.join("books.json"),
+            r#"{
+                "items": "enchanted_book",
+                "modelPrefix": "book_cit/",
+                "type": "stored_entchantment",
+                "parameters": { "levelSeparator": "_lvl_" }
+            }"#,
+        )
+        .unwrap();
+
+        let rules = load_rules(&root);
+        assert_eq!(rules.len(), 2);
+
+        let cit = CitRules::new(rules);
+        let mut trident = ItemStack::new("minecraft:trident", 1);
+        trident
+            .data_mut()
+            .enchantments
+            .push(("minecraft:channeling".into(), 1));
+        assert!(cit.select(Kind::Item, &trident, Hand::Main, 250).is_some());
+
+        let mut book = ItemStack::new("minecraft:enchanted_book", 1);
+        book.data_mut()
+            .stored_enchantments
+            .push(("minecraft:unbreaking".into(), 2));
+        assert!(cit.select(Kind::Item, &book, Hand::Main, 0).is_some());
+
+        let mut book_lvl1 = ItemStack::new("minecraft:enchanted_book", 1);
+        book_lvl1
+            .data_mut()
+            .stored_enchantments
+            .push(("minecraft:unbreaking".into(), 1));
+        assert!(cit.select(Kind::Item, &book_lvl1, Hand::Main, 0).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_component_data_display_name() {
+        let root = temp_root("comp_name");
+        let vcit = root.join("assets/minecraft/variants-cit");
+        let tex_swords = root.join("assets/minecraft/textures/item/named_swords");
+        fs::create_dir_all(&vcit).unwrap();
+        fs::create_dir_all(&tex_swords).unwrap();
+        fs::write(tex_swords.join("steel_sword.png"), b"png").unwrap();
+
+        fs::write(
+            vcit.join("swords.json"),
+            r#"{
+                "items": "diamond_sword",
+                "modelPrefix": "named_swords/",
+                "type": "component_data",
+                "parameters": { "property": "display_name" }
+            }"#,
+        )
+        .unwrap();
+
+        let rules = load_rules(&root);
+        assert_eq!(rules.len(), 1);
+        let cit = CitRules::new(rules);
+
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.data_mut().custom_name = Some(horizon_world::nbt::Tag::String(
+            "steev18's great Steel Sword".into(),
+        ));
+        assert!(cit.select(Kind::Item, &sword, Hand::Main, 1561).is_some());
+
+        let plain = ItemStack::new("minecraft:diamond_sword", 1);
+        assert!(cit.select(Kind::Item, &plain, Hand::Main, 1561).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
