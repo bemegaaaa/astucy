@@ -7346,6 +7346,7 @@ impl Game<'_> {
     pub(super) fn mob_hit_within(&self, reach: f64) -> Option<(usize, f64, [f64; 3])> {
         let (eye, dir) = self.aim()?;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
+        let mut best_dead: Option<(usize, f64, [f64; 3])> = None;
         for (i, m) in self.mobs.iter().enumerate() {
             // ProjectileUtil.getEntityHitResult: the mob the player rides
             // shares its root vehicle and is never the hit, nor is the
@@ -7355,18 +7356,26 @@ impl Game<'_> {
             if m.removed || Some(m.id) == self.riding || Some(m.id) == self.remote_camera_id() {
                 continue;
             }
-            if let Some(t) = ray_box(eye, dir, reach, m.bounds())
-                && best.is_none_or(|b| t < b.1)
-            {
+            let Some(t) = ray_box(eye, dir, reach, m.bounds()) else {
+                continue;
+            };
+            // Dying mobs (!alive) and currently-invulnerable overlapping mobs
+            // (hurt_time > 0 at equal distance) must not block living/vulnerable
+            // targets when standing inside stacked mobs, while still keeping
+            // health-0 lobby NPCs clickable when no living mob is hit.
+            let target = if m.alive() { &mut best } else { &mut best_dead };
+            if target.is_none_or(|(bi, bt, _)| {
+                t < bt || (t == bt && m.hurt_time == 0 && self.mobs[bi].hurt_time > 0)
+            }) {
                 let point = Vec3::new(
                     eye[0] + dir[0] * t,
                     eye[1] + dir[1] * t,
                     eye[2] + dir[2] * t,
                 );
-                best = Some((i, t, interact_location(point, m.position)));
+                *target = Some((i, t, interact_location(point, m.position)));
             }
         }
-        best
+        best.or(best_dead)
     }
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
