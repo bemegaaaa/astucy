@@ -1084,6 +1084,61 @@ pub fn horizon_available() -> bool {
     horizon_dist_dir().is_some()
 }
 
+fn has_prepare_data(dist: &Path) -> bool {
+    dist.join("research-lock.json").is_file()
+        && (dist.join("mods").join("horizon").join("src").join("test").join("java").is_dir()
+            || dist.join("exporters").is_dir())
+}
+
+fn extract_zip_to(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let reader = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("zip: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("criar pasta zip: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("criar pasta pai zip: {e}"))?;
+            }
+            let mut out = std::fs::File::create(&out_path)
+                .map_err(|e| format!("criar arquivo zip: {e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("extrair arquivo zip: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_prepare_data_from_github(dist: &Path) -> Result<(), String> {
+    if has_prepare_data(dist) {
+        return Ok(());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Astucy-Launcher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("http: {e}"))?;
+    let bytes = client
+        .get("https://github.com/bemegaaaa/astucy/releases/latest/download/horizon-prepare-data.zip")
+        .send()
+        .map_err(|e| format!("download prepare-data: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("status prepare-data: {e}"))?
+        .bytes()
+        .map_err(|e| format!("bytes prepare-data: {e}"))?;
+    if !bytes.starts_with(b"PK") {
+        return Err("horizon-prepare-data.zip inválido".into());
+    }
+    extract_zip_to(&bytes, dist)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UpdateReport {
     pub latest_tag: String,
@@ -1119,9 +1174,13 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         .to_string();
 
     let h_root = horizon_root().ok_or_else(|| "diretório de dados ausente".to_string())?;
+    let dist = h_root.join("dist").join(HORIZON_DIST_SUBDIR);
     let tag_file = h_root.join(".github-release-tag");
     let current_tag = std::fs::read_to_string(&tag_file).unwrap_or_default();
     if current_tag.trim() == tag {
+        if dist.exists() && !has_prepare_data(&dist) {
+            let _ = ensure_prepare_data_from_github(&dist);
+        }
         return Ok(UpdateReport {
             latest_tag: tag,
             updated: false,
@@ -1188,7 +1247,6 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
         Ok(true)
     };
 
-    let dist = h_root.join("dist").join(HORIZON_DIST_SUBDIR);
     #[cfg(windows)]
     let (client_assets, prepare_assets, launcher_assets) = (
         ["horizon-client.exe", "horizon-client-windows-x64.exe"],
@@ -1208,6 +1266,24 @@ pub fn check_github_updates() -> Result<UpdateReport, String> {
     }
     if download_asset(&prepare_assets, &dist.join(HORIZON_PREPARE_BIN))? {
         client_updated = true;
+    }
+    if let Some(prep_url) = assets.iter().find_map(|a| {
+        let n = a.get("name").and_then(|v| v.as_str())?;
+        n.eq_ignore_ascii_case("horizon-prepare-data.zip")
+            .then(|| a.get("browser_download_url").and_then(|v| v.as_str()))
+            .flatten()
+    }) {
+        let bytes = client
+            .get(prep_url)
+            .send()
+            .map_err(|e| format!("download prepare-data: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("download prepare-data status: {e}"))?
+            .bytes()
+            .map_err(|e| format!("download prepare-data bytes: {e}"))?;
+        if bytes.starts_with(b"PK") {
+            extract_zip_to(&bytes, &dist)?;
+        }
     }
 
     let tag_ver = tag.trim_start_matches(['v', 'V']);
@@ -1291,6 +1367,11 @@ fn prepare_root_dir(dist: &Path, h_root: &Path) -> PathBuf {
 
     // 2. Verificar se o bundle de recursos do Horizon já está pronto
     let prepare_exe = dist.join(HORIZON_PREPARE_BIN);
+    if !ready_fast && !has_prepare_data(&dist) {
+        stage(app, "astucy", 0, 5, "baixando dados de preparo…");
+        ensure_prepare_data_from_github(&dist)
+            .map_err(|e| fail(app, &format!("Falha ao baixar dados de preparo: {e}")))?;
+    }
     let prep_root = prepare_root_dir(&dist, &h_root);
     let check_ok = ready_fast
         || (res_dir.join("horizon-resources.json").exists()

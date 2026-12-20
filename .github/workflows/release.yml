@@ -42,6 +42,16 @@ jobs:
           Copy-Item horizon/target/release/horizon-prepare.exe dist/horizon-prepare.exe
           Copy-Item launcher/src-tauri/target/release/launcher.exe dist/Astucy-Launcher.exe
 
+          Remove-Item -Recurse -Force prep-stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force prep-stage/mods/horizon/src/test | Out-Null
+          Copy-Item horizon/research-lock.json prep-stage/research-lock.json
+          Copy-Item -Recurse horizon/mods/horizon/src/test/java prep-stage/mods/horizon/src/test/java
+          if (Test-Path horizon/exporters) {
+            Copy-Item -Recurse horizon/exporters prep-stage/exporters
+          }
+          Compress-Archive -Path "prep-stage/*" -DestinationPath dist/horizon-prepare-data.zip -Force
+          Remove-Item -Recurse -Force prep-stage
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
