@@ -1486,11 +1486,11 @@ impl Game<'_> {
                     continue;
                 }
 
-                // 7. `watermark`: spinning mini Iris logo + ASTUCY + 0.1 (`Modules.java:767-788`)
+                // 7. `watermark`: spinning mini Iris logo + ASTUCY + 0.2.1 (`Modules.java:767-788`)
                 if m.id == "watermark" {
                     let fsz = 17.0 * sc;
                     let mw = ui.measure(Face::SemiBold, fsz, "ASTUCY");
-                    let vw = ui.measure(Face::Regular, fsz, "0.1");
+                    let vw = ui.measure(Face::Regular, fsz, "0.2.1");
                     let cw = 26.0 * sc + mw + 7.0 * sc + vw + 11.0 * sc;
                     let ch = 30.0 * sc;
                     let wx = (m.anchor[0] * uw).clamp(2.0, (uw - cw - 2.0).max(2.0));
@@ -1500,7 +1500,7 @@ impl Game<'_> {
                     }
                     let ty = wy + (ch - fsz * 1.42) * 0.5;
                     ui.text(Face::SemiBold, fsz, wx + 24.0 * sc, ty, fg_col, "ASTUCY");
-                    ui.text(Face::Regular, fsz, wx + 24.0 * sc + mw + 6.0 * sc, ty, hex(m.fg_rgb, 142), "0.1");
+                    ui.text(Face::Regular, fsz, wx + 24.0 * sc + mw + 6.0 * sc, ty, hex(m.fg_rgb, 142), "0.2.1");
                     wm_logo = Some(((wx + 13.0 * sc) * k_to_gui, (wy + ch * 0.5) * k_to_gui, 14.5 * sc * k_to_gui));
                     new_boxes.push((idx, [wx * k_to_gui, wy * k_to_gui, cw * k_to_gui, ch * k_to_gui]));
                     continue;
@@ -2006,13 +2006,13 @@ impl Game<'_> {
                     horizon_core::version::astucy_mc_version()
                 };
                 let loaded_mods = [
-                    ("Astucy Client", "0.2.0"),
+                    ("Astucy Client", "0.2.1"),
                     ("Horizon Engine", mc_ver),
                     ("wgpu Renderer (Sodium-class)", mc_ver),
                     ("WGSL Shader Pipeline (Iris-class)", mc_ver),
                     ("CIT Resewn (OptiFine CIT Engine)", mc_ver),
-                    ("Astucy Menu Glass & Blur FX", "0.2.0"),
-                    ("Astucy Native PvP Telemetry", "0.2.0"),
+                    ("Astucy Menu Glass & Blur FX", "0.2.1"),
+                    ("Astucy Native PvP Telemetry", "0.2.1"),
                 ];
                 for (i, &(mname, mver)) in loaded_mods.iter().enumerate() {
                     let delay = i as f32 * 24.0;
