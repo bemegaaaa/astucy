@@ -56,6 +56,69 @@ fn resolve_unchecked(props: &str, value: &str) -> String {
     format!("assets/{namespace}/{value}")
 }
 
+/// Resolves a relative directory path under `root` case-insensitively on case-sensitive
+/// filesystems (Linux), returning the actual on-disk `/`-separated relative path.
+pub fn resolve_dir_ci(root: &Path, rel: &str) -> Option<String> {
+    if root.join(rel).is_dir() {
+        return Some(rel.to_owned());
+    }
+    let mut cur = root.to_path_buf();
+    let mut out = Vec::new();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        let exact = cur.join(seg);
+        if exact.is_dir() {
+            cur = exact;
+            out.push(seg.to_owned());
+            continue;
+        }
+        let entries = fs::read_dir(&cur).ok()?;
+        let found = entries.flatten().find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(seg)
+                && fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+        })?;
+        let actual = found.file_name().to_string_lossy().into_owned();
+        cur = found.path();
+        out.push(actual);
+    }
+    Some(out.join("/"))
+}
+
+/// Resolves a relative file path under `root` case-insensitively on case-sensitive
+/// filesystems (Linux), returning the actual on-disk `/`-separated relative path.
+pub fn resolve_file_ci(root: &Path, rel: &str) -> Option<String> {
+    if root.join(rel).is_file() {
+        return Some(rel.to_owned());
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let (last, parents) = parts.split_last()?;
+    let parent_rel = parents.join("/");
+    let resolved_parent = if parent_rel.is_empty() {
+        String::new()
+    } else {
+        resolve_dir_ci(root, &parent_rel)?
+    };
+    let parent_path = if resolved_parent.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(&resolved_parent)
+    };
+    let entries = fs::read_dir(&parent_path).ok()?;
+    let found = entries.flatten().find(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(last)
+            && fs::metadata(e.path()).is_ok_and(|m| m.is_file())
+    })?;
+    let actual_file = found.file_name().to_string_lossy().into_owned();
+    if resolved_parent.is_empty() {
+        Some(actual_file)
+    } else {
+        Some(format!("{resolved_parent}/{actual_file}"))
+    }
+}
+
 /// Every `.properties` file under `assets/*/optifine/<feature>/` and the legacy
 /// `assets/*/mcpatcher/<feature>/` of `root`, as sorted resource paths. `feature` is a folder
 /// (`ctm`, `cit`, `random/entity`, `sky/world0`).
@@ -75,9 +138,12 @@ pub fn properties_files_in(root: &Path, tops: &[&str], feature: &str) -> Vec<Str
         let ns = ns.file_name().to_string_lossy().into_owned();
         for top in tops {
             let base = format!("assets/{ns}/{top}/{feature}");
+            let Some(resolved) = resolve_dir_ci(root, &base) else {
+                continue;
+            };
             walk(
-                &root.join(&base),
-                &base,
+                &root.join(&resolved),
+                &resolved,
                 &[".properties"],
                 0,
                 &mut seen,
@@ -124,7 +190,10 @@ fn walk(
         out.extend(
             files
                 .into_iter()
-                .filter(|file| endings.iter().any(|end| file.ends_with(end)))
+                .filter(|file| {
+                    let lower = file.to_ascii_lowercase();
+                    endings.iter().any(|end| lower.ends_with(end))
+                })
                 .map(|file| format!("{rel}/{file}")),
         );
         return;
@@ -140,10 +209,11 @@ fn walk(
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let rel = format!("{rel}/{name}");
+        let lower = name.to_ascii_lowercase();
         // `metadata` follows links: overlay folders are links into the packs and vanilla.
         match fs::metadata(e.path()) {
             Ok(m) if m.is_dir() => walk(&e.path(), &rel, endings, depth + 1, seen, out),
-            Ok(_) if endings.iter().any(|end| name.ends_with(end)) => out.push(rel),
+            Ok(_) if endings.iter().any(|end| lower.ends_with(end)) => out.push(rel),
             _ => {}
         }
     }

@@ -233,12 +233,21 @@ impl Game<'_> {
     /// The day time the frame draws (sky, sun, moon, the sky's light): PvP & HUD's time of day,
     /// else the world's. The world's own `day_time` and everything that plays by it stay.
     pub(super) fn view_day_time(&self) -> i64 {
+        if self.own_view()
+            && let Some(m) = self.pvp.astucy.find("timechanger")
+            && m.enabled
+        {
+            return ((m.level.clamp(0.0, 1.0) * 24000.0) as i64).rem_euclid(24000);
+        }
         let fixed = self.settings.extras.pvp.tweaks.time;
         horizon_client::pvp::view_day_time(self.world.day_time, fixed.filter(|_| self.own_view()))
     }
     /// The rain and thunder levels the frame draws (rain, the sky's colour and light, fog): PvP &
     /// HUD's weather, else the world's. Gameplay (riptide, mobs, crops) keeps the world's.
     pub(super) fn view_weather(&self, partial: f32) -> (f32, f32) {
+        if self.own_view() && self.pvp.astucy.is_on("clearweather") {
+            return (0.0, 0.0);
+        }
         match self.settings.extras.pvp.tweaks.weather {
             Some(w) if self.own_view() && self.can_have_weather() => w.levels(),
             _ => self.weather_levels(partial),

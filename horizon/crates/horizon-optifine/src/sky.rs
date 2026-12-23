@@ -363,19 +363,23 @@ impl Skies {
         for ns in ["minecraft"] {
             for top in ["optifine", "mcpatcher"] {
                 let base = format!("assets/{ns}/{top}/sky");
-                let Ok(dirs) = std::fs::read_dir(root.join(&base)) else {
+                let Some(resolved_base) = crate::paths::resolve_dir_ci(root, &base) else {
+                    continue;
+                };
+                let Ok(dirs) = std::fs::read_dir(root.join(&resolved_base)) else {
                     continue;
                 };
                 for dir in dirs.flatten() {
                     let name = dir.file_name().to_string_lossy().into_owned();
-                    let Some(world) = name.strip_prefix("world").and_then(|n| n.parse().ok())
+                    let lower = name.to_ascii_lowercase();
+                    let Some(world) = lower.strip_prefix("world").and_then(|n| n.parse().ok())
                     else {
                         continue;
                     };
                     if out.worlds.contains_key(&world) {
                         continue; // optifine/ before mcpatcher/
                     }
-                    let sky = WorldSky::scan(root, &format!("{base}/{name}"));
+                    let sky = WorldSky::scan(root, &format!("{resolved_base}/{name}"));
                     if sky != WorldSky::default() {
                         out.worlds.insert(world, sky);
                     }
@@ -394,42 +398,58 @@ impl WorldSky {
     /// The layers and bodies of the folder at resource path `dir`.
     fn scan(root: &Path, dir: &str) -> Self {
         let read = |file: &str| {
-            std::fs::read_to_string(root.join(file))
+            let actual = crate::paths::resolve_file_ci(root, file)?;
+            std::fs::read_to_string(root.join(actual))
                 .ok()
                 .map(|t| Properties::parse(&t))
         };
-        let feature = dir.split_once("/sky/").map_or("", |(_, w)| w);
-        let mut layers: Vec<(u32, SkyLayer)> = Vec::new();
+        let feature = dir
+            .split('/')
+            .last()
+            .unwrap_or("");
+        let mut layers: Vec<((u8, u32, String), SkyLayer)> = Vec::new();
         for file in properties_files(root, &format!("sky/{feature}")) {
-            if !file.starts_with(dir) {
+            if !file.to_ascii_lowercase().starts_with(&dir.to_ascii_lowercase()) {
                 continue;
             }
             let stem = file.rsplit('/').next().unwrap_or("");
-            let Some(n) = stem
+            let lower = stem.to_ascii_lowercase();
+            if lower == "sun.properties" || lower == "moon_phases.properties" {
+                continue;
+            }
+            let sort_key = if let Some(n) = lower
                 .strip_prefix("sky")
                 .and_then(|s| s.strip_suffix(".properties"))
-                .and_then(|n| n.parse().ok())
-            else {
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                (0u8, n, lower)
+            } else if lower.ends_with(".properties") {
+                (1u8, 0, lower)
+            } else {
                 continue;
             };
             let Some(p) = read(&file) else { continue };
             match SkyLayer::parse(&file, &p) {
-                Some(layer) if root.join(&layer.source).is_file() => layers.push((n, layer)),
-                Some(layer) => log::warn!("{file}: no texture {}", layer.source),
+                Some(mut layer) => {
+                    if let Some(actual) = crate::paths::resolve_file_ci(root, &layer.source) {
+                        layer.source = actual;
+                        layers.push((sort_key, layer));
+                    } else {
+                        log::warn!("{file}: no texture {}", layer.source);
+                    }
+                }
                 None => log::warn!("{file}: unknown blend or bad source; skipped"),
             }
         }
-        layers.sort_by_key(|(n, _)| *n);
+        layers.sort_by(|(a, _), (b, _)| a.cmp(b));
         let body = |name: &str| {
             let props = format!("{dir}/{name}.properties");
             let p = read(&props).unwrap_or_default();
-            let source = match p.get("source") {
+            let candidate = match p.get("source") {
                 Some(s) => with_png(&resolve(&props, s)?),
                 None => format!("{dir}/{name}.png"),
             };
-            if !root.join(&source).is_file() {
-                return None;
-            }
+            let source = crate::paths::resolve_file_ci(root, &candidate)?;
             let blend = p
                 .get("blend")
                 .and_then(Blend::parse)

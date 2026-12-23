@@ -36,6 +36,15 @@ impl Game<'_> {
             self.open_astucy_menu(true);
             return Ok(());
         }
+        if (key == KeyCode::F7 || raw == KeyCode::F7)
+            && self.screen == Screen::Playing
+            && self.pvp.astucy.is_on("stopwatch")
+        {
+            let shift = self.physical_keys.contains(&KeyCode::ShiftLeft)
+                || self.physical_keys.contains(&KeyCode::ShiftRight);
+            self.astucy_toggle_stopwatch(shift);
+            return Ok(());
+        }
         if self.sort_key_press(key)
             || horizon_client::keybinds::key_name(key)
                 .is_some_and(|name| self.hud_editor_key_press(name))

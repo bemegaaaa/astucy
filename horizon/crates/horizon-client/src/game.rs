@@ -58,6 +58,7 @@ mod allays;
 mod armor_stands;
 mod astucy;
 mod astucy_cosmetics;
+mod dynamic_island;
 mod atlas_slots;
 mod attachment_sync;
 mod autosave;

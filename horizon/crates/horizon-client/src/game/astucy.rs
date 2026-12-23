@@ -203,9 +203,9 @@ pub(super) struct AstucyState {
     pub zoom_factor: f32,
     pub saved_flash_at: Option<Instant>,
     pub anims: HashMap<&'static str, f32>,
-    pub card_hov: [f32; 48],
-    pub card_on: [f32; 48],
-    pub card_flash: [Option<Instant>; 48],
+    pub card_hov: [f32; 64],
+    pub card_on: [f32; 64],
+    pub card_flash: [Option<Instant>; 64],
     pub key_anim: [f32; 7],
     pub crosshair_pixels: [u32; 17],
     pub crosshair_invert: bool,
@@ -226,13 +226,19 @@ pub(super) struct AstucyState {
     pub nametags_hide_others: bool,
     pub nametags_randomize_others: bool,
     pub custom_nick_focused: bool,
+    pub island: super::dynamic_island::DynamicIslandState,
+    pub cached_ram_mb: u64,
+    pub last_ram_sample: Option<Instant>,
+    pub stopwatch_running: bool,
+    pub stopwatch_accum_ms: u64,
+    pub stopwatch_started_at: Option<Instant>,
 }
 
 impl Default for AstucyState {
     fn default() -> Self {
         let default_mods = build_default_modules();
-        let mut card_on = [0.0; 48];
-        for (i, m) in default_mods.iter().enumerate().take(48) {
+        let mut card_on = [0.0; 64];
+        for (i, m) in default_mods.iter().enumerate().take(64) {
             card_on[i] = if m.enabled { 1.0 } else { 0.0 };
         }
         let now = Instant::now();
@@ -267,9 +273,9 @@ impl Default for AstucyState {
             zoom_factor: 1.0,
             saved_flash_at: None,
             anims: HashMap::new(),
-            card_hov: [0.0; 48],
+            card_hov: [0.0; 64],
             card_on,
-            card_flash: [None; 48],
+            card_flash: [None; 64],
             key_anim: [0.0; 7],
             crosshair_pixels: default_crosshair_pixels(),
             crosshair_invert: true,
@@ -290,6 +296,12 @@ impl Default for AstucyState {
             nametags_hide_others: false,
             nametags_randomize_others: false,
             custom_nick_focused: false,
+            island: Default::default(),
+            cached_ram_mb: 0,
+            last_ram_sample: None,
+            stopwatch_running: false,
+            stopwatch_accum_ms: 0,
+            stopwatch_started_at: None,
         }
     }
 }
@@ -439,10 +451,20 @@ fn build_default_modules() -> Vec<AstucyMod> {
         AstucyMod::new("fpsgraph", "FPS Graph", "FPS sparkline", Info, true, true, [0.845, 0.400]),
         AstucyMod::new("realtime", "Real Time", "Local time clock", Info, true, true, [0.845, 0.560]),
         AstucyMod::new("nametags", "NameTags", "3rd-person own tag, nick hider & custom nick", Visuals, false, true, [0.500, 0.500]),
+        AstucyMod::new("dynamic_island", "Dynamic Island", "Spotify now playing & live alerts", Info, true, true, [0.500, 0.014]),
+        AstucyMod::new("lowarmor", "Combat Alerts", "Totem pop, low HP & armor alerts", Combat, false, true, [0.5, 0.5]),
+        AstucyMod::new("timechanger", "Time Changer", "Override client sky time (slider)", Visuals, false, true, [0.5, 0.5]),
+        AstucyMod::new("clearweather", "No Rain", "Always clear sky & better FPS", Visuals, false, true, [0.5, 0.5]),
+        AstucyMod::new("pvpsupplies", "PvP Supplies", "GApples, pearls & arrows counter", Combat, true, true, [0.845, 0.785]),
+        AstucyMod::new("stopwatch", "Stopwatch", "F7 start/pause, Shift+F7 reset", Utility, true, true, [0.012, 0.212]),
     ];
 
-    // Preset padrão: Auto Sprint, FPS, Ping, CPS, CIT, NameTags e Health Indicators ativos (+ 1.8.9 Combat apenas no modo 1.8.9)
-    for id in ["sprint", "fps", "ping", "cps", "cit", "nametags", "healthtag"] {
+    if let Some(m) = list.iter_mut().find(|m| m.id == "timechanger") {
+        m.level = 0.25;
+    }
+
+    // Preset padrão: Auto Sprint, FPS, Ping, CPS, CIT, NameTags, Health Indicators, Dynamic Island e Combat Alerts ativos
+    for id in ["sprint", "fps", "ping", "cps", "cit", "nametags", "healthtag", "dynamic_island", "lowarmor"] {
         if let Some(m) = list.iter_mut().find(|m| m.id == id) {
             m.enabled = true;
         }
@@ -793,8 +815,42 @@ fn prefix_of(id: &str, name: &'static str) -> &'static str {
         "realtime" => "Time",
         "watermark" => "Astucy",
         "fpsgraph" => "FPS",
+        "dynamic_island" => "ISLAND",
+        "pvpsupplies" => "SUPPLIES",
+        "stopwatch" => "TIMER",
         _ => name,
     }
+}
+
+fn format_biome_name(raw: &str) -> String {
+    let trimmed = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    if trimmed.is_empty() {
+        return "Plains".to_owned();
+    }
+    trimmed
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), c.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn active_pack_name(packs: &[String]) -> String {
+    for raw in packs {
+        let s = raw.strip_prefix("file/").unwrap_or(raw);
+        if s == "vanilla" || s.is_empty() {
+            continue;
+        }
+        let s = s.strip_suffix(".zip").unwrap_or(s);
+        return s.to_owned();
+    }
+    "Vanilla".to_owned()
 }
 
 impl Game<'_> {
@@ -1158,6 +1214,45 @@ impl Game<'_> {
             .map(|s| s.count)
             .sum();
 
+        let (mut gapple_count, mut pearl_count, mut arrow_count) = (0u32, 0u32, 0u32);
+        for slot in self.inventory.iter().chain(std::iter::once(&self.offhand)).flatten() {
+            if slot.item.ends_with("golden_apple") {
+                gapple_count += slot.count;
+            } else if slot.item.ends_with("ender_pearl") {
+                pearl_count += slot.count;
+            } else if slot.item.ends_with("arrow") {
+                arrow_count += slot.count;
+            }
+        }
+
+        self.pvp.astucy.island.ensure_started();
+        let ram_mb = self.pvp.astucy.island.current_ram_mb();
+        let ram_str = if ram_mb > 0 {
+            format!("{ram_mb} MB")
+        } else {
+            "—".to_owned()
+        };
+        let biome_str = self
+            .player
+            .as_ref()
+            .map(|p| format_biome_name(self.biome_at([p.position.x, p.position.y, p.position.z])))
+            .unwrap_or_else(|| format!("{:?}", self.dim));
+        let pack_str = active_pack_name(&self.settings.resource_packs);
+        let is_sprinting = self.clock.sprinting();
+        let sw_ms = self.pvp.astucy.stopwatch_accum_ms
+            + self
+                .pvp
+                .astucy
+                .stopwatch_started_at
+                .filter(|_| self.pvp.astucy.stopwatch_running)
+                .map_or(0, |t| t.elapsed().as_millis() as u64);
+        let sw_str = format!(
+            "{:02}:{:02}.{}",
+            (sw_ms / 60_000) % 100,
+            (sw_ms / 1000) % 60,
+            (sw_ms / 100) % 10
+        );
+
         // Collect real armor pieces (or preview in HUD Editor): (slot_idx, icon_id, rem, pct, rgb)
         let slot_icons = ["armor_boots", "armor_legs", "armor_chest", "armor_helmet"];
         let mut armor_rows: Vec<(Option<usize>, &'static str, u32, f32, u32)> = Vec::new();
@@ -1244,9 +1339,87 @@ impl Game<'_> {
         let key_anim = self.pvp.astucy.key_anim;
         let has_target = self.crosshair_living() == Some(true) || editing_hud;
 
+        // Combat Alerts -> Dynamic Island (totem pop, low HP, low armor, combo milestone)
+        let combo_num = self.pvp.combo.count(now_secs);
+        if self.pvp.astucy.is_on("lowarmor") && !editing_hud {
+            if let Some(prev) = self.pvp.astucy.island.last_totem_count
+                && totem_count < prev
+            {
+                self.pvp.astucy.island.push_alert(
+                    "TOTEM POPPED!",
+                    format!("{totem_count} left"),
+                    0xF59E0B,
+                    2.8,
+                );
+            }
+            self.pvp.astucy.island.last_totem_count = Some(totem_count);
+
+            if hp > 0.0
+                && hp <= 6.0
+                && self
+                    .pvp
+                    .astucy
+                    .island
+                    .last_low_hp_alert
+                    .is_none_or(|t| t.elapsed().as_secs_f32() >= 8.0)
+            {
+                self.pvp.astucy.island.last_low_hp_alert = Some(Instant::now());
+                self.pvp.astucy.island.push_alert(
+                    "LOW HEALTH",
+                    format!("{hp:.1} HP"),
+                    0xEF4444,
+                    2.5,
+                );
+            }
+
+            if let Some(min_pct) = armor_rows
+                .iter()
+                .filter(|(slot, _, _, _, _)| slot.is_some())
+                .map(|(_, _, _, pct, _)| (*pct * 100.0).round() as u32)
+                .min()
+                && min_pct < 15
+                && self
+                    .pvp
+                    .astucy
+                    .island
+                    .last_low_armor_alert
+                    .is_none_or(|t| t.elapsed().as_secs_f32() >= 12.0)
+            {
+                self.pvp.astucy.island.last_low_armor_alert = Some(Instant::now());
+                self.pvp.astucy.island.push_alert(
+                    "LOW ARMOR",
+                    format!("{min_pct}% durability"),
+                    0xFB923C,
+                    2.8,
+                );
+            }
+
+            if combo_num >= 5
+                && combo_num % 5 == 0
+                && combo_num != self.pvp.astucy.island.last_combo_milestone
+            {
+                self.pvp.astucy.island.last_combo_milestone = combo_num;
+                self.pvp.astucy.island.push_alert(
+                    format!("{combo_num}x COMBO!"),
+                    "Keep it going",
+                    0xA855F7,
+                    2.2,
+                );
+            } else if combo_num == 0 {
+                self.pvp.astucy.island.last_combo_milestone = 0;
+            }
+        }
+        let min_armor_pct_str = armor_rows
+            .iter()
+            .map(|(_, _, _, p, _)| (*p * 100.0).round() as u32)
+            .min()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "100%".to_owned());
+
         let mut new_boxes = Vec::new();
         let mut wm_logo: Option<(f32, f32, f32)> = None;
         let mut armor_sprites: Vec<(usize, f32, f32)> = Vec::new();
+        let mut island_cfg: Option<(usize, [f32; 2], f32, f32, bool)> = None;
         {
             let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
             let (uw, uh) = (ui.w, ui.h);
@@ -1254,6 +1427,10 @@ impl Game<'_> {
 
             for (idx, m) in self.pvp.astucy.mods.iter().enumerate() {
                 if !m.has_hud || !m.enabled {
+                    continue;
+                }
+                if m.id == "dynamic_island" {
+                    island_cfg = Some((idx, m.anchor, m.scale.clamp(0.6, 2.0), m.bg_opacity, m.show_prefix));
                     continue;
                 }
                 let sc = m.scale.clamp(0.6, 2.0);
@@ -1486,11 +1663,11 @@ impl Game<'_> {
                     continue;
                 }
 
-                // 7. `watermark`: spinning mini Iris logo + ASTUCY + 0.2.2 (`Modules.java:767-788`)
+                // 7. `watermark`: spinning mini Iris logo + ASTUCY + 0.3.0 (`Modules.java:767-788`)
                 if m.id == "watermark" {
                     let fsz = 17.0 * sc;
                     let mw = ui.measure(Face::SemiBold, fsz, "ASTUCY");
-                    let vw = ui.measure(Face::Regular, fsz, "0.2.2");
+                    let vw = ui.measure(Face::Regular, fsz, "0.3.0");
                     let cw = 26.0 * sc + mw + 7.0 * sc + vw + 11.0 * sc;
                     let ch = 30.0 * sc;
                     let wx = (m.anchor[0] * uw).clamp(2.0, (uw - cw - 2.0).max(2.0));
@@ -1500,7 +1677,7 @@ impl Game<'_> {
                     }
                     let ty = wy + (ch - fsz * 1.42) * 0.5;
                     ui.text(Face::SemiBold, fsz, wx + 24.0 * sc, ty, fg_col, "ASTUCY");
-                    ui.text(Face::Regular, fsz, wx + 24.0 * sc + mw + 6.0 * sc, ty, hex(m.fg_rgb, 142), "0.2.2");
+                    ui.text(Face::Regular, fsz, wx + 24.0 * sc + mw + 6.0 * sc, ty, hex(m.fg_rgb, 142), "0.3.0");
                     wm_logo = Some(((wx + 13.0 * sc) * k_to_gui, (wy + ch * 0.5) * k_to_gui, 14.5 * sc * k_to_gui));
                     new_boxes.push((idx, [wx * k_to_gui, wy * k_to_gui, cw * k_to_gui, ch * k_to_gui]));
                     continue;
@@ -1511,24 +1688,26 @@ impl Game<'_> {
                     "fps" => format!("{fps_num}"),
                     "ping" => format!("{ping_ms} ms"),
                     "server" => server_str.clone(),
-                    "memory" => "28%".to_owned(),
+                    "memory" => ram_str.clone(),
                     "speed" => format!("{bps:.2} bps"),
                     "sessao" => session_str.clone(),
                     "hora" => time_str.clone(),
-                    "bioma" => format!("{:?}", self.dim),
+                    "bioma" => biome_str.clone(),
                     "coords" => format!("{px_pos}  {py_pos}  {pz_pos}  {facing_letter}"),
                     "cps" => format!("{cps_l} | {cps_r}"),
                     "reach" => reach_val.clone(),
                     "totem" => format!("{totem_count}"),
-                    "sprint" => "ON".to_owned(),
+                    "sprint" => if is_sprinting { "Sprinting" } else { "Ready" }.to_owned(),
                     "itens" | "itemcount" => held_str.clone(),
-                    "pack" => "Astucy".to_owned(),
+                    "pack" => pack_str.clone(),
                     "health" => if abs > 0.05 { format!("{hp:.1} +{}", abs.round() as i32) } else { format!("{hp:.1}") },
                     "hunger" => format!("{food}  {sat:.1}"),
                     "combo" => combo_val.clone(),
-                    "armordur" => armor_rows.first().map(|(_, _, r, _, _)| format!("{r}")).unwrap_or_else(|| "100%".to_owned()),
+                    "armordur" => min_armor_pct_str.clone(),
                     "daycounter" => format!("{day_num}"),
                     "realtime" => real_time_str.clone(),
+                    "pvpsupplies" => format!("G:{gapple_count}  P:{pearl_count}  A:{arrow_count}"),
+                    "stopwatch" => sw_str.clone(),
                     _ => continue,
                 };
 
@@ -1556,6 +1735,25 @@ impl Game<'_> {
                 ui.text(Face::Medium, fsz, cx + 11.0 * sc + pre_w, ty, fg_col, &raw);
 
                 new_boxes.push((idx, [cx * k_to_gui, cy * k_to_gui, chip_w * k_to_gui, chip_h * k_to_gui]));
+            }
+            if let Some((idx, anchor, sc, bg_opacity, show_prefix)) = island_cfg {
+                let b = super::dynamic_island::draw_dynamic_island(
+                    &mut ui,
+                    &mut self.pvp.astucy.island,
+                    anchor,
+                    sc,
+                    bg_opacity,
+                    show_prefix,
+                    fps_num,
+                    ping_ms.max(0) as u32,
+                    now_secs,
+                    0.016,
+                    uw,
+                    uh,
+                );
+                if b[2] > 1.0 {
+                    new_boxes.push((idx, b));
+                }
             }
             ui.finish();
         }
@@ -2006,13 +2204,13 @@ impl Game<'_> {
                     horizon_core::version::astucy_mc_version()
                 };
                 let loaded_mods = [
-                    ("Astucy Client", "0.2.2"),
+                    ("Astucy Client", "0.3.0"),
                     ("Horizon Engine", mc_ver),
                     ("wgpu Renderer (Sodium-class)", mc_ver),
                     ("WGSL Shader Pipeline (Iris-class)", mc_ver),
                     ("CIT Resewn (OptiFine CIT Engine)", mc_ver),
-                    ("Astucy Menu Glass & Blur FX", "0.2.2"),
-                    ("Astucy Native PvP Telemetry", "0.2.2"),
+                    ("Astucy Menu Glass & Blur FX", "0.3.0"),
+                    ("Astucy Native PvP Telemetry", "0.3.0"),
                 ];
                 for (i, &(mname, mver)) in loaded_mods.iter().enumerate() {
                     let delay = i as f32 * 24.0;
@@ -3347,9 +3545,17 @@ impl Game<'_> {
                     self.pvp.astucy.editing_mod = Some(mod_idx);
                 } else if let Some(m) = self.pvp.astucy.mods.get_mut(mod_idx) {
                     m.enabled = !m.enabled;
-                    if mod_idx < 48 {
+                    let mname = m.name;
+                    let now_on = m.enabled;
+                    if mod_idx < 64 {
                         self.pvp.astucy.card_flash[mod_idx] = Some(Instant::now());
                     }
+                    self.pvp.astucy.island.push_alert(
+                        mname,
+                        if now_on { "Enabled" } else { "Disabled" },
+                        if now_on { 0x4ADE80 } else { 0x94A3B8 },
+                        1.8,
+                    );
                     self.save_astucy_config();
                 }
                 return;
@@ -3556,5 +3762,26 @@ impl Game<'_> {
             }
         }
         false
+    }
+
+    pub(super) fn astucy_toggle_stopwatch(&mut self, reset: bool) {
+        if reset {
+            self.pvp.astucy.stopwatch_running = false;
+            self.pvp.astucy.stopwatch_accum_ms = 0;
+            self.pvp.astucy.stopwatch_started_at = None;
+            self.pvp.astucy.island.push_alert("Stopwatch", "Reset", 0x94A3B8, 1.5);
+            return;
+        }
+        if self.pvp.astucy.stopwatch_running {
+            if let Some(started) = self.pvp.astucy.stopwatch_started_at.take() {
+                self.pvp.astucy.stopwatch_accum_ms += started.elapsed().as_millis() as u64;
+            }
+            self.pvp.astucy.stopwatch_running = false;
+            self.pvp.astucy.island.push_alert("Stopwatch", "Paused", 0xFACC15, 1.5);
+        } else {
+            self.pvp.astucy.stopwatch_started_at = Some(Instant::now());
+            self.pvp.astucy.stopwatch_running = true;
+            self.pvp.astucy.island.push_alert("Stopwatch", "Started", 0x4ADE80, 1.5);
+        }
     }
 }

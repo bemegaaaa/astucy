@@ -883,7 +883,7 @@ fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let top = (ui.h - block) / 2.0;
     ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "ASTUCY");
     let tagline = format!(
-        "Astucy Client v0.2.2 · Rust Engine {}",
+        "Astucy Client v0.3.0 · Rust Engine {}",
         horizon_core::version::astucy_mc_version()
     );
     ui.text_centered(
