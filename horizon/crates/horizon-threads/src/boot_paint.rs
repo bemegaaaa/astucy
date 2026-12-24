@@ -149,7 +149,7 @@ pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[
         } else {
             "26.3"
         };
-        let tagline_str = format!("Astucy Client v0.3.0 · Rust Engine {ver}");
+        let tagline_str = format!("Astucy Client v0.3.1 · Rust Engine {ver}");
         let tagline_text: Vec<u16> = tagline_str.encode_utf16().collect();
         let tagline_top = top + size * 1.45 + small * 0.6;
         let mut tagline_rect = RECT {

@@ -1412,8 +1412,9 @@ fn prepare_root_dir(dist: &Path, h_root: &Path) -> PathBuf {
             return Err(fail(app, "server-26.3.jar ausente para preparar os recursos do jogo."));
         }
 
-        // Java 25 exigido pelos exporters do 26.3
-        let (java_exe, _) = pick_java(25)?;
+        // JDK 25 exigido pelos exporters do 26.3 (precisa de javac)
+        stage(app, "astucy", 3, 5, "verificando JDK 25…");
+        let (java_exe, _) = pick_jdk(25)?;
         let java_home = java_exe
             .parent()
             .and_then(|b| b.parent())
@@ -1791,33 +1792,46 @@ fn java_candidates_scan() -> Vec<(PathBuf, u32)> {
 }
 
 fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
+    download_temurin(major, false)
+}
+
+fn download_temurin(major: u32, jdk: bool) -> Result<(PathBuf, u32), String> {
+    let kind = if jdk { "jdk" } else { "jre" };
     #[cfg(not(windows))]
     {
         return Err(format!(
-            "Java {major} não encontrado. No Fedora, instale com: sudo dnf install java-{major}-openjdk-devel"
+            "Java {major} ({kind}) não encontrado. No Fedora, instale com: sudo dnf install java-{major}-openjdk-devel"
         ));
     }
     #[cfg(windows)]
     {
     let base = data_base_dir()?.join("java");
-    let dest_dir = base.join(format!("jre-{major}"));
-    for exe_name in ["javaw.exe", "java.exe"] {
-        let existing = dest_dir.join("bin").join(exe_name);
-        if existing.exists()
-            && let Some(m) = java_major(&existing)
-        {
-            return Ok((existing, m));
+    let dest_dir = base.join(format!("{kind}-{major}"));
+    let exe_order = if jdk {
+        ["java.exe", "javaw.exe"]
+    } else {
+        ["javaw.exe", "java.exe"]
+    };
+    let jdk_ok = !jdk || dest_dir.join("bin").join("javac.exe").is_file();
+    if jdk_ok {
+        for exe_name in exe_order {
+            let existing = dest_dir.join("bin").join(exe_name);
+            if existing.exists()
+                && let Some(m) = java_major(&existing)
+            {
+                return Ok((existing, m));
+            }
         }
     }
     std::fs::create_dir_all(&base).map_err(|e| format!("criar pasta java: {e}"))?;
-    let zip_path = base.join(format!("jre-{major}.zip"));
+    let zip_path = base.join(format!("{kind}-{major}.zip"));
     let url = format!(
-        "https://api.adoptium.net/v3/binary/latest/{major}/ga/windows/x64/jre/hotspot/normal/eclipse"
+        "https://api.adoptium.net/v3/binary/latest/{major}/ga/windows/x64/{kind}/hotspot/normal/eclipse"
     );
     download_to(&url, &zip_path, None)
-        .map_err(|e| format!("falha ao baixar Java {major} automaticamente: {e}"))?;
+        .map_err(|e| format!("falha ao baixar Java {major} ({kind}) automaticamente: {e}"))?;
 
-    let tmp_dir = base.join(format!("jre-{major}.tmp"));
+    let tmp_dir = base.join(format!("{kind}-{major}.tmp"));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("pasta temp java: {e}"))?;
     let file = std::fs::File::open(&zip_path).map_err(|e| format!("abrir zip java: {e}"))?;
@@ -1827,7 +1841,7 @@ fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
-        // Remove o diretório raiz (ex.: jdk-25.0.1+8-jre/) para ficar direto em jre-{major}/bin/...
+        // Remove o diretório raiz (ex.: jdk-25.0.1+8/) para ficar direto em {kind}-{major}/bin/...
         let mut comps = rel.components();
         let _root = comps.next();
         let stripped: PathBuf = comps.collect();
@@ -1855,15 +1869,29 @@ fn download_temurin_jre(major: u32) -> Result<(PathBuf, u32), String> {
     if let Ok(mut guard) = JAVA_CACHE.lock() {
         *guard = None;
     }
-    for exe_name in ["javaw.exe", "java.exe"] {
+    for exe_name in exe_order {
         let exe = dest_dir.join("bin").join(exe_name);
         if exe.exists() {
             let m = java_major(&exe).unwrap_or(major);
             return Ok((exe, m));
         }
     }
-    Err(format!("Java {major} baixado, mas javaw.exe não encontrado"))
+    Err(format!("Java {major} ({kind}) baixado, mas java.exe não encontrado"))
     }
+}
+
+fn has_javac(java_exe: &Path) -> bool {
+    let bin = if cfg!(windows) { "javac.exe" } else { "javac" };
+    java_exe.parent().is_some_and(|b| b.join(bin).is_file())
+}
+
+/// Escolhe um JDK completo (com `javac`) para o `horizon-prepare`.
+fn pick_jdk(need: u32) -> Result<(PathBuf, u32), String> {
+    let all = java_candidates();
+    if let Some(c) = all.iter().rev().find(|(p, m)| *m >= need && has_javac(p)) {
+        return Ok(c.clone());
+    }
+    download_temurin(need, true)
 }
 
 /// Escolhe o Java certo para a versão: Java 8 exato nas antigas (17+ quebra o
