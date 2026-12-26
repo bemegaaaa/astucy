@@ -147,6 +147,7 @@ pub struct MouseLook {
     xpos: f64,
     ypos: f64,
     ignore_first_move: bool,
+    ignore_until: Option<std::time::Instant>,
     smooth_turn_x: SmoothDouble,
     smooth_turn_y: SmoothDouble,
     accumulated_dx: f64,
@@ -161,6 +162,7 @@ impl Default for MouseLook {
             xpos: 0.0,
             ypos: 0.0,
             ignore_first_move: true,
+            ignore_until: None,
             smooth_turn_x: SmoothDouble::default(),
             smooth_turn_y: SmoothDouble::default(),
             accumulated_dx: 0.0,
@@ -178,6 +180,24 @@ impl MouseLook {
         self.ignore_first_move = true;
     }
 
+    /// Drops any accumulated relative/absolute motion immediately (used on
+    /// grab changes, window resize, and fullscreen toggles).
+    pub fn clear_accumulated(&mut self) {
+        self.accumulated_dx = 0.0;
+        self.accumulated_dy = 0.0;
+        self.smooth_turn_x.reset();
+        self.smooth_turn_y.reset();
+    }
+
+    /// Ignores incoming mouse motion events for `duration` (absorbs multi-event
+    /// compositor warp/resize spikes on Linux Wayland/X11/XWayland).
+    pub fn ignore_motion_for(&mut self, duration: std::time::Duration) {
+        let until = std::time::Instant::now() + duration;
+        self.ignore_until = Some(self.ignore_until.map_or(until, |cur| cur.max(until)));
+        self.ignore_first_move = true;
+        self.clear_accumulated();
+    }
+
     /// `onMove`: relative motion counts while the pointer is grabbed, absolute
     /// motion otherwise.
     pub fn on_move(
@@ -189,6 +209,12 @@ impl MouseLook {
         window_active: bool,
         grabbed: bool,
     ) {
+        if self.ignore_until.is_some_and(|t| std::time::Instant::now() < t) {
+            self.xpos = xpos;
+            self.ypos = ypos;
+            return;
+        }
+        self.ignore_until = None;
         if self.ignore_first_move {
             self.xpos = xpos;
             self.ypos = ypos;

@@ -655,6 +655,8 @@ impl Game<'_> {
     }
     /// F11 (key.fullscreen): Window.toggleFullScreen, remembered in options.txt.
     pub(super) fn toggle_fullscreen(&mut self) {
+        self.mouse
+            .ignore_motion_for(std::time::Duration::from_millis(250));
         // Splitscreen: another player's F11 toggles the window it plays in, kept out of its
         // options (a profile that saved it would turn the next window fullscreen on joining).
         if self.options.split_guest {

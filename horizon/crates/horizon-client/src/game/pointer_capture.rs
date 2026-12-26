@@ -187,12 +187,15 @@ impl Game<'_> {
             // Its grab is internal (an agent turns the view with `mouse-move`). A grab the
             // window already held when a scripted run began stays the system's until the
             // run ends (`settle_after_run`).
+            self.mouse.clear_accumulated();
             if capture {
                 self.mouse.set_ignore_first_move();
             }
             self.captured = capture;
         } else if capture {
-            self.mouse.set_ignore_first_move();
+            self.mouse.ignore_motion_for(std::time::Duration::from_millis(
+                if cfg!(target_os = "linux") { 120 } else { 40 },
+            ));
             // macOS warps by re-associating the mouse with the pointer,
             // which undoes a Locked grab and leaves the pointer free: warp
             // first there. Wayland moves a pointer only while it is locked,
@@ -238,6 +241,8 @@ impl Game<'_> {
             }
             self.captured = false;
             self.capture_mode = None;
+            self.mouse.clear_accumulated();
+            self.mouse.set_ignore_first_move();
         }
         // MouseHandler.grabMouse and releaseMouse: the mouse position is
         // the window's centre whenever the pointer's grab state changes, so

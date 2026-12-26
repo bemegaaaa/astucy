@@ -374,6 +374,13 @@ impl ApplicationHandler for Game<'_> {
             if x != 0.0 || y != 0.0 {
                 self.pad_yield_input(event_loop);
             }
+            // Linux compositors (Wayland/X11/XWayland) occasionally emit bogus
+            // multi-hundred-pixel warp deltas on pointer grab, container close,
+            // or fullscreen toggle.
+            #[cfg(target_os = "linux")]
+            if x.abs() > 350.0 || y.abs() > 350.0 {
+                return;
+            }
             // MouseHandler.onMove with the pointer grabbed; applied once per frame.
             self.note_input(
                 input_trace::InputOrigin::User,

@@ -10376,6 +10376,8 @@ impl Game<'_> {
                     horizon_client::preedit::set_preedit(None)
                 }
                 WindowEvent::Resized(size) => {
+                    self.mouse
+                        .ignore_motion_for(std::time::Duration::from_millis(120));
                     if let Some(r) = &mut self.renderer {
                         r.resize(size.width, size.height);
                     }
@@ -11047,12 +11049,26 @@ impl Game<'_> {
                         && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
                 {
                     // The anvil rename box takes every key but Escape (AnvilScreen.keyPressed).
+                    // Guard against Linux X11/Wayland phantom key-repeat floods (e.g. stuck `]`):
+                    // allow repeat only for editing/navigation keys, not arbitrary text insertion.
                     if let Some(shortcut) = self.edit_shortcut(&event) {
                         self.station_shortcut(shortcut);
                     } else if let PhysicalKey::Code(key) = event.physical_key
                         && self.station_key(key)
                     {
-                    } else {
+                    } else if !event.repeat
+                        || matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(
+                                KeyCode::Backspace
+                                    | KeyCode::Delete
+                                    | KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::Home
+                                    | KeyCode::End
+                            )
+                        )
+                    {
                         let backspace = event.physical_key == PhysicalKey::Code(KeyCode::Backspace);
                         self.station_text(event.text.as_deref(), backspace);
                     }
