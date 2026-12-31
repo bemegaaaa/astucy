@@ -260,6 +260,7 @@ impl Game<'_> {
         let now = self.started.elapsed().as_secs_f64();
         self.pvp.combo.attacked(id, now);
         self.pvp.reach.hit(distance, now);
+        self.pvp.astucy.hitmarker_at = Some(std::time::Instant::now());
     }
     /// A mouse press, counted for clicks per second while playing with a widget that shows them.
     pub(super) fn pvp_click(&mut self, button: MouseButton) {

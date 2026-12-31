@@ -63,6 +63,10 @@ impl Queue {
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         vacuum(&dir, MAX_KEPT);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(10))
+            .timeout_read(NET_TIMEOUT)
+            .build();
         let (jobs, todo) = channel::<Job>();
         let (finished, done) = channel();
         std::thread::Builder::new()
@@ -70,7 +74,7 @@ impl Queue {
             .spawn(move || {
                 for (requests, headers, progress) in todo {
                     if finished
-                        .send(run(&dir, &requests, &headers, &progress))
+                        .send(run(&agent, &dir, &requests, &headers, &progress))
                         .is_err()
                     {
                         break;
@@ -93,19 +97,64 @@ impl Queue {
     }
 }
 
-/// `DownloadQueue.runDownload`: each pack into `<dir>/<id>/`, logged.
+/// `DownloadQueue.runDownload`: each pack into `<dir>/<id>/`, logged (parallel for multi-pack batches).
 fn run(
+    agent: &ureq::Agent,
     dir: &Path,
     requests: &[Request],
     headers: &[(&'static str, String)],
     progress: &Sender<Progress>,
 ) -> Batch {
+    let mut results: Vec<(&Request, String, Result<PathBuf, String>)> = Vec::with_capacity(requests.len());
+    if requests.len() <= 1 {
+        for request in requests {
+            let id = horizon_protocol::crypto::uuid_string(request.id);
+            let _ = progress.send(Progress::RequestStart);
+            let result =
+                download_file_with_agent(agent, &dir.join(&id), request, headers, MAX_SIZE, progress);
+            let _ = progress.send(Progress::RequestFinished(result.is_ok()));
+            results.push((request, id, result));
+        }
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let workers = requests.len().min(4);
+        let collected = std::sync::Mutex::new(Vec::with_capacity(requests.len()));
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= requests.len() {
+                            break;
+                        }
+                        let request = &requests[i];
+                        let id = horizon_protocol::crypto::uuid_string(request.id);
+                        let _ = progress.send(Progress::RequestStart);
+                        let result = download_file_with_agent(
+                            agent,
+                            &dir.join(&id),
+                            request,
+                            headers,
+                            MAX_SIZE,
+                            progress,
+                        );
+                        let _ = progress.send(Progress::RequestFinished(result.is_ok()));
+                        if let Ok(mut guard) = collected.lock() {
+                            guard.push((i, id, result));
+                        }
+                    }
+                });
+            }
+        });
+        let mut items = collected.into_inner().unwrap_or_default();
+        items.sort_by_key(|(i, _, _)| *i);
+        for (i, id, result) in items {
+            results.push((&requests[i], id, result));
+        }
+    }
+
     let mut batch = Batch::default();
-    for request in requests {
-        let id = horizon_protocol::crypto::uuid_string(request.id);
-        let _ = progress.send(Progress::RequestStart);
-        let result = download_file(&dir.join(&id), request, headers, MAX_SIZE, progress);
-        let _ = progress.send(Progress::RequestFinished(result.is_ok()));
+    for (request, id, result) in results {
         // DownloadQueue.LogEntry, its fields in the codec's order.
         let mut entry = vec![
             ("id", serde_json::Value::from(id)),
@@ -211,6 +260,20 @@ fn download_file_within(
     progress: &Sender<Progress>,
     timeout: std::time::Duration,
 ) -> Result<PathBuf, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout.min(std::time::Duration::from_secs(10)))
+        .timeout_read(timeout)
+        .build();
+    download_file_with_agent(&agent, dir, request, headers, max_size, progress)
+}
+fn download_file_with_agent(
+    agent: &ureq::Agent,
+    dir: &Path,
+    request: &Request,
+    headers: &[(&'static str, String)],
+    max_size: u64,
+    progress: &Sender<Progress>,
+) -> Result<PathBuf, String> {
     let target = request.sha1.as_ref().map(|sha1| dir.join(sha1));
     if let (Some(target), Some(sha1)) = (&target, &request.sha1) {
         if matches(target, sha1) {
@@ -234,11 +297,7 @@ fn download_file_within(
             })
             .map_err(|e| format!("Failed to remove existing file {}: {e}", target.display()))?;
     }
-    let mut call = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .build()
-        .get(&request.url);
+    let mut call = agent.get(&request.url);
     for (name, value) in headers {
         call = call.set(name, value);
     }
@@ -297,9 +356,9 @@ fn save_hashed(
     max_size: u64,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<String> {
-    let mut out = fs::File::create(path)?;
+    let mut out = io::BufWriter::with_capacity(256 * 1024, fs::File::create(path)?);
     let mut hasher = Sha1::new();
-    let mut buffer = [0u8; 8196];
+    let mut buffer = [0u8; 65_536];
     let mut read_so_far = 0u64;
     loop {
         let n = input.read(&mut buffer)?;
@@ -316,6 +375,7 @@ fn save_hashed(
         out.write_all(&buffer[..n])?;
         hasher.update(&buffer[..n]);
     }
+    out.flush()?;
     Ok(hex(&hasher.finalize()))
 }
 

@@ -7135,6 +7135,16 @@ impl Renderer {
     }
     /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
     /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
+    pub fn set_color_grade(
+        &mut self,
+        saturation: f32,
+        vibrance: f32,
+        contrast: f32,
+        brightness: f32,
+    ) {
+        self.world_post
+            .set_color_grade(&self.queue, saturation, vibrance, contrast, brightness);
+    }
     pub fn set_world_post(
         &mut self,
         scale: f32,

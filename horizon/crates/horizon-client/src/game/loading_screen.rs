@@ -274,6 +274,9 @@ impl Loading {
         self.draw_menu(&mut batch);
         self.menu.frame_drawn((batch.width, batch.height));
         let mut frame = loading_frame(&batch);
+        if self.gui.is_some() && horizon_client::menu_style::get().fonts.is_some() {
+            frame.menu_blur = Some(16.0);
+        }
         frame.yaw = self.panorama_rotation.update(
             self.started.elapsed().as_secs_f32(),
             self.settings.file.double("panoramaScrollSpeed") as f32,

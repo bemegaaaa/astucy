@@ -6,6 +6,7 @@ use tauri::{
 
 pub mod auth;
 pub mod engine;
+pub mod horizon_mods;
 pub mod profile;
 
 /// Pedido de troca de conta vindo de dentro do jogo

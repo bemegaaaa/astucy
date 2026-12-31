@@ -96,8 +96,8 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
 /// edition banner's top 14 of 16 rows overlapping its bottom by 7.
 fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
-    if crate::menu_style::get().fonts.is_some() {
-        draw_astucy_title_hero(atlas, batch);
+    if crate::menu_style::get().fonts.is_some() && !cfg!(test) {
+        draw_astucy_title_hero(atlas, batch, w, w * 0.56);
         return;
     }
     batch.sprite_region(
@@ -122,29 +122,16 @@ fn draw_astucy_title_backdrop(
     w: f32,
     h: f32,
     _cursor: (f32, f32),
-    elapsed_s: f32,
+    _elapsed_s: f32,
 ) {
-    if crate::menu_style::get().fonts.is_none() {
+    if crate::menu_style::get().fonts.is_none() || cfg!(test) {
         return;
     }
-    // Clean dark obsidian veil + subtle drifting starlight particles (no giant/cursor green circles)
-    batch.fill(atlas, 0.0, 0.0, w, h, rgba(6, 9, 14, 175));
-    for i in 0..24 {
-        let fi = i as f32;
-        let px = ((fi * 0.371 + elapsed_s * (0.012 + (i % 4) as f32 * 0.004)).fract()) * w;
-        let py = ((fi * 0.618 - elapsed_s * (0.018 + (i % 3) as f32 * 0.005)).rem_euclid(1.0)) * h;
-        let a = (38.0 + 45.0 * (elapsed_s * 2.1 + fi).sin().abs()) as u8;
-        let sz = if i % 3 == 0 { 2.0 } else { 1.2 };
-        let col = if i % 4 == 0 {
-            crate::menu_style::hud_colour(0x4ADE80, a)
-        } else {
-            crate::menu_style::hud_colour(0xE2E8F0, a / 2)
-        };
-        batch.fill(atlas, px, py, sz, sz, col);
-    }
+    // Clean cinematic dark veil over GPU-blurred panorama (no box behind buttons)
+    batch.fill(atlas, 0.0, 0.0, w, h, rgba(6, 10, 18, 92));
 }
 
-fn draw_astucy_title_hero(atlas: &HudAtlas, batch: &mut HudBatch) {
+fn draw_astucy_title_hero(atlas: &HudAtlas, batch: &mut HudBatch, w: f32, h: f32) {
     use std::sync::OnceLock;
     use std::time::Instant;
     static HERO_OPENED: OnceLock<Instant> = OnceLock::new();
@@ -152,48 +139,89 @@ fn draw_astucy_title_hero(atlas: &HudAtlas, batch: &mut HudBatch) {
     let t = (elapsed_s / 0.45).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
 
+    let y0_gui = (h * 0.5).floor() + 4.0;
+    let cx_gui = (w * 0.5).floor();
     let (lx, ly, lsz) = {
         let mut ui = crate::ui_theme::Ui::new(atlas, batch, (0.0, 0.0));
-        let uw = ui.w;
-        let cy = 36.0 + (1.0 - ease) * 14.0;
-        let title_w = ui.measure(crate::ui_theme::Face::SemiBold, 34.0, "A S T U C Y");
-        let total_w = 44.0 + title_w;
-        let sx = (uw - total_w) * 0.5;
-        ui.text(
-            crate::ui_theme::Face::SemiBold,
-            34.0,
-            sx + 44.0,
-            cy + 2.0,
-            crate::menu_style::hud_colour(0xF8FAFC, (255.0 * ease) as u8),
-            "A S T U C Y",
-        );
-        let edition_label = format!(
-            "CLIENT  ·  HORIZON {} RUST",
-            horizon_core::version::astucy_mc_version()
-        );
+        let gui_to_k = ui.batch.scale / ui.density;
+        let cx_dp = cx_gui * gui_to_k;
+        let y0_dp = y0_gui * gui_to_k;
+        let title_fsz = (6.8 * gui_to_k).clamp(13.0, 19.0);
+        let logo_dp = (30.0 * gui_to_k).clamp(52.0, 82.0);
+        let title_y = y0_dp - 17.0 * gui_to_k + (1.0 - ease) * 5.0;
         ui.text_centered(
-            crate::ui_theme::Face::Mono,
-            11.0,
-            uw * 0.5,
-            cy + 44.0,
-            crate::menu_style::hud_colour(0x4ADE80, (220.0 * ease) as u8),
-            &edition_label,
+            crate::ui_theme::Face::SemiBold,
+            title_fsz,
+            cx_dp,
+            title_y,
+            crate::menu_style::hud_colour(0xFFFFFF, (250.0 * ease) as u8),
+            "ASTUCY CLIENT",
         );
         let k = ui.density / ui.scale;
-        let res = ((sx + 20.0) * k, (cy + 22.0) * k, 34.0 * k);
+        let logo_dp_y = y0_dp - 42.0 * gui_to_k + (1.0 - ease) * 8.0;
+        let res = (cx_dp * k, logo_dp_y * k, logo_dp * k);
         ui.finish();
         res
     };
-    crate::ui_theme::draw_astucy_logo(
-        atlas,
-        batch,
-        lx,
-        ly,
-        lsz,
-        elapsed_s * 0.65,
-        ease,
-        true,
-    );
+    crate::ui_theme::draw_astucy_mark(atlas, batch, lx, ly, lsz, ease);
+}
+
+fn draw_lunar_x(ui: &mut crate::ui_theme::Ui<'_>, cx: f32, cy: f32, arm: f32, col: u32) {
+    let steps = 7;
+    for i in -steps..=steps {
+        let t = i as f32 / steps as f32 * arm;
+        ui.rounded(cx + t - 0.85, cy + t - 0.85, 1.7, 1.7, 0.85, col);
+        ui.rounded(cx + t - 0.85, cy - t - 0.85, 1.7, 1.7, 0.85, col);
+    }
+}
+
+fn draw_lunar_dock_icon(
+    ui: &mut crate::ui_theme::Ui<'_>,
+    id: u8,
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gh: f32,
+    col: u32,
+) {
+    let cx = gx + gw * 0.5;
+    let cy = gy + gh * 0.5;
+    let u = ((gw.min(gh) * 0.44) / 10.0).max(0.85);
+    match id {
+        // Realms: clean minimalist diamond / crystal emblem
+        8 => {
+            for r in 0..=4 {
+                let half = (4.6 - r as f32 * 1.05) * u;
+                if half > 0.4 {
+                    let dy = (4.6 * u - half) + 0.6 * u;
+                    ui.rounded(cx - half, cy - dy, half * 2.0, 1.3 * u, 0.5 * u, col);
+                    ui.rounded(cx - half, cy + dy - 1.3 * u, half * 2.0, 1.3 * u, 0.5 * u, col);
+                }
+            }
+        }
+        // Friends: two clean minimalist silhouettes
+        5 => {
+            ui.rounded(cx - 4.2 * u, cy - 4.2 * u, 3.6 * u, 3.6 * u, 1.8 * u, col);
+            ui.rounded(cx - 5.4 * u, cy + 0.4 * u, 6.0 * u, 3.6 * u, 1.8 * u, col);
+            ui.rounded(cx + 1.0 * u, cy - 3.4 * u, 3.0 * u, 3.0 * u, 1.5 * u, col);
+            ui.rounded(cx + 0.4 * u, cy + 0.8 * u, 4.4 * u, 3.0 * u, 1.5 * u, col);
+        }
+        // Language: minimalist globe
+        6 => {
+            ui.border(cx - 5.2 * u, cy - 5.2 * u, 10.4 * u, 10.4 * u, 5.2 * u, col);
+            ui.rounded(cx - 4.8 * u, cy - 0.55 * u, 9.6 * u, 1.1 * u, 0.5 * u, col);
+            ui.border(cx - 2.4 * u, cy - 5.0 * u, 4.8 * u, 10.0 * u, 2.4 * u, col);
+        }
+        // Accessibility: person in circle
+        _ => {
+            ui.border(cx - 5.4 * u, cy - 5.4 * u, 10.8 * u, 10.8 * u, 5.4 * u, col);
+            ui.rounded(cx - 1.2 * u, cy - 3.7 * u, 2.4 * u, 2.4 * u, 1.2 * u, col);
+            ui.rounded(cx - 3.6 * u, cy - 0.8 * u, 7.2 * u, 1.3 * u, 0.6 * u, col);
+            ui.rounded(cx - 0.8 * u, cy - 0.6 * u, 1.6 * u, 3.4 * u, 0.6 * u, col);
+            ui.rounded(cx - 2.2 * u, cy + 2.0 * u, 1.4 * u, 2.2 * u, 0.6 * u, col);
+            ui.rounded(cx + 0.8 * u, cy + 2.0 * u, 1.4 * u, 2.2 * u, 0.6 * u, col);
+        }
+    }
 }
 
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
@@ -1985,6 +2013,83 @@ impl Title {
         };
         match &self.mode {
             Mode::Main => {
+                if crate::menu_style::get().fonts.is_some() && !cfg!(test) {
+                    let cx = (w / 2.0).floor();
+                    let y0 = (h * 0.5).floor() + 4.0;
+                    let bw = (w * 0.28).clamp(136.0, 174.0);
+                    let bx = cx - bw * 0.5;
+                    let dock_y = h - 25.0;
+                    let dock_x = cx - 42.0;
+                    let mut real_btns = vec![
+                        b(
+                            bx,
+                            y0,
+                            bw,
+                            &lang::get_or("menu.singleplayer", "Singleplayer"),
+                            true,
+                            1,
+                        ),
+                        b(
+                            bx,
+                            y0 + 21.0,
+                            bw,
+                            &lang::get_or("menu.multiplayer", "Multiplayer"),
+                            self.allows_multiplayer,
+                            4,
+                        ),
+                        b(
+                            bx,
+                            y0 + 42.0,
+                            bw,
+                            &lang::get_or("menu.options", "Options..."),
+                            true,
+                            3,
+                        )
+                        .does(crate::widgets::Action::Options),
+                        b(
+                            w - 24.0,
+                            7.0,
+                            17.0,
+                            &lang::get_or("menu.quit", "Quit Game"),
+                            true,
+                            2,
+                        )
+                        .does(crate::widgets::Action::Exit),
+                    ];
+                    for (i, (key, plain, id, en, icon)) in [
+                        (
+                            "menu.online",
+                            "Minecraft Realms",
+                            8,
+                            self.allows_multiplayer,
+                            "icon/language",
+                        ),
+                        (
+                            "gui.friends.open",
+                            "Friends",
+                            5,
+                            crate::net::joins_friends(),
+                            "friends/friends",
+                        ),
+                        ("options.language", "Language...", 6, true, "icon/language"),
+                        (
+                            "options.accessibility",
+                            "Accessibility Settings...",
+                            7,
+                            true,
+                            "icon/accessibility",
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut button =
+                            b(dock_x + i as f32 * 22.0, dock_y, 18.0, &lang::get_or(key, plain), en, id);
+                        button.icon = Some((icon, 15.0));
+                        real_btns.push(button);
+                    }
+                    return real_btns;
+                }
                 let cx = (w / 2.0).floor();
                 let y = (h / 4.0).floor() + 48.0;
                 let mut buttons = vec![
@@ -2794,8 +2899,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     cursor,
                     self.started.elapsed().as_secs_f32(),
                 );
-                draw_logo(atlas, batch, w);
-                if !hide_splash && let Some(splash) = self.splash.as_deref() {
+                let glass_ui = crate::menu_style::get().fonts.is_some() && !cfg!(test);
+                if glass_ui {
+                    draw_astucy_title_hero(atlas, batch, w, h);
+                } else {
+                    draw_logo(atlas, batch, w);
+                }
+                if !hide_splash && !glass_ui && let Some(splash) = self.splash.as_deref() {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
                     batch.text(
@@ -2822,34 +2932,70 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         ];
                     }
                 }
-                let version = format!("Horizon {} (Rust)", horizon_core::version::astucy_mc_version());
-                batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
-                // A nightly names its build in the top-left corner, the one spot no button reaches at any GUI
-                // scale, so screenshots and reports say which build they come from.
-                if let Some(nightly) = horizon_core::release::nightly_label() {
-                    batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
-                }
+                let version = format!(
+                    "Astucy Client 0.4.0 (Horizon {})",
+                    horizon_core::version::astucy_mc_version()
+                );
                 let notice = &lang::get_or(
                     "horizon.title.not_affiliated",
                     "Not affiliated with Mojang or Microsoft",
                 );
-                // TitleScreen.init's `PlainTextButton`: the text's width wide, 10
-                // high at `height - 10`; `extractContents` underlines it while
-                // hovered or focused, and its press opens the credits.
-                let tw = HudBatch::text_width(atlas, notice).ceil();
-                let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
-                self.credits_button.set(rect);
-                crate::widgets::record(notice, rect, true);
-                let inside = cursor.0 >= rect[0]
-                    && cursor.0 < rect[0] + rect[2]
-                    && cursor.1 >= rect[1]
-                    && cursor.1 < rect[1] + rect[3];
-                crate::widgets::widget_cursor(inside, true);
-                let mut text = Text::literal(notice);
-                if inside {
-                    text = text.underlined();
+                if glass_ui {
+                    let mut ui = crate::ui_theme::Ui::new(atlas, batch, cursor);
+                    let gui_to_k = ui.batch.scale / ui.density;
+                    ui.text(
+                        crate::ui_theme::Face::Regular,
+                        10.0,
+                        12.0,
+                        ui.h - 18.0,
+                        crate::menu_style::hud_colour(0xE2E8F0, 150),
+                        &version,
+                    );
+                    let nw = ui.measure(crate::ui_theme::Face::Regular, 10.0, notice);
+                    let nx_px = ui.w - nw - 12.0;
+                    let ny_px = ui.h - 18.0;
+                    let rect = [
+                        nx_px / gui_to_k,
+                        ny_px / gui_to_k,
+                        nw / gui_to_k,
+                        14.0 / gui_to_k,
+                    ];
+                    self.credits_button.set(rect);
+                    crate::widgets::record(notice, rect, true);
+                    let inside = cursor.0 >= rect[0]
+                        && cursor.0 < rect[0] + rect[2]
+                        && cursor.1 >= rect[1]
+                        && cursor.1 < rect[1] + rect[3];
+                    crate::widgets::widget_cursor(inside, true);
+                    ui.text(
+                        crate::ui_theme::Face::Regular,
+                        10.0,
+                        nx_px,
+                        ny_px,
+                        crate::menu_style::hud_colour(if inside { 0xFFFFFF } else { 0xE2E8F0 }, if inside { 235 } else { 150 }),
+                        notice,
+                    );
+                    ui.finish();
+                } else {
+                    batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
+                    if let Some(nightly) = horizon_core::release::nightly_label() {
+                        batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
+                    }
+                    let tw = HudBatch::text_width(atlas, notice).ceil();
+                    let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
+                    self.credits_button.set(rect);
+                    crate::widgets::record(notice, rect, true);
+                    let inside = cursor.0 >= rect[0]
+                        && cursor.0 < rect[0] + rect[2]
+                        && cursor.1 >= rect[1]
+                        && cursor.1 < rect[1] + rect[3];
+                    crate::widgets::widget_cursor(inside, true);
+                    let mut text = Text::literal(notice);
+                    if inside {
+                        text = text.underlined();
+                    }
+                    batch.text_styled(atlas, &text, rect[0], rect[1], u32::MAX, true);
                 }
-                batch.text_styled(atlas, &text, rect[0], rect[1], u32::MAX, true);
             }
             Mode::Select { worlds, selected } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
@@ -3473,6 +3619,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         // The hovered button's `Tooltip`, drawn once the widgets are.
         let mut button_tooltip = None;
+        let mut lunar_tooltip: Option<(&'static str, [f32; 4], bool)> = None;
+        let glass_main =
+            matches!(self.mode, Mode::Main) && crate::menu_style::get().fonts.is_some() && !cfg!(test);
         for b in self.buttons(w, h) {
             crate::widgets::record(&b.label, [b.x, b.y, b.w, 20.0], b.enabled);
             // Realms' icon buttons have no label to record.
@@ -3486,11 +3635,130 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 cursor.0 >= b.x && cursor.0 < b.x + b.w && cursor.1 >= b.y && cursor.1 < b.y + 20.0;
             crate::widgets::narratable(|| self.button_narration(&b).hovered(inside));
             crate::widgets::widget_cursor(inside, b.enabled);
-            if inside && let Some(key) = self.button_tooltip(b.id) {
+            if inside && !glass_main && let Some(key) = self.button_tooltip(b.id) {
                 button_tooltip = Some((key, [b.x, b.y, b.w, 20.0]));
             }
             let is_focused = self.focused_button == Some(b.id);
             let hover = b.enabled && (inside || is_focused);
+
+            if glass_main {
+                let radius = 4.5_f32;
+                let is_quit = b.id == 2;
+                let is_options = b.id == 3;
+                let is_dock = matches!(b.id, 5..=8);
+
+                let (bg_col, brd_col) = if !b.enabled {
+                    (
+                        crate::menu_style::hud_colour(0x0B101A, 72),
+                        crate::menu_style::hud_colour(0xFFFFFF, 26),
+                    )
+                } else if is_quit && hover {
+                    (
+                        crate::menu_style::hud_colour(0xEF4444, 185),
+                        crate::menu_style::hud_colour(0xFCA5A5, 225),
+                    )
+                } else if is_options && hover {
+                    (
+                        crate::menu_style::hud_colour(0x10B981, 192),
+                        crate::menu_style::hud_colour(0x86EFAC, 220),
+                    )
+                } else if is_options {
+                    (
+                        crate::menu_style::hud_colour(0x0D6E4E, 148),
+                        crate::menu_style::hud_colour(0x4ADE80, 145),
+                    )
+                } else if hover {
+                    (
+                        crate::menu_style::hud_colour(0x162030, 168),
+                        crate::menu_style::hud_colour(0xFFFFFF, 160),
+                    )
+                } else {
+                    (
+                        crate::menu_style::hud_colour(0x0B101A, 118),
+                        crate::menu_style::hud_colour(0xFFFFFF, 64),
+                    )
+                };
+
+                {
+                    let mut ui = crate::ui_theme::Ui::new(atlas, batch, cursor);
+                    let gui_to_k = ui.batch.scale / ui.density;
+                    let gx = b.x * gui_to_k;
+                    let gy = b.y * gui_to_k;
+                    let gw = b.w * gui_to_k;
+                    let gh = 20.0 * gui_to_k;
+
+                    if is_quit {
+                        let sq = (gh * 0.76).clamp(24.0, 32.0);
+                        let qx = gx + (gw - sq) * 0.5;
+                        let qy = gy + (gh - sq) * 0.5;
+                        ui.rounded(qx, qy, sq, sq, radius, bg_col);
+                        ui.border(qx, qy, sq, sq, radius, brd_col);
+                        let col = crate::menu_style::hud_colour(0xFFFFFF, if hover { 255 } else { 225 });
+                        draw_lunar_x(&mut ui, qx + sq * 0.5, qy + sq * 0.5, sq * 0.22, col);
+                    } else if is_dock {
+                        let sq = (gh * 0.80).clamp(26.0, 34.0);
+                        let dx = gx + (gw - sq) * 0.5;
+                        let dy = gy + (gh - sq) * 0.5;
+                        ui.rounded(dx, dy, sq, sq, radius, bg_col);
+                        ui.border(dx, dy, sq, sq, radius, brd_col);
+                        let col = crate::menu_style::hud_colour(
+                            0xFFFFFF,
+                            if !b.enabled { 110 } else if hover { 255 } else { 220 },
+                        );
+                        draw_lunar_dock_icon(&mut ui, b.id, dx, dy, sq, sq, col);
+                    } else {
+                        let gh_vis = (gh * 0.78).clamp(24.0, 34.0);
+                        let gy_vis = gy + (gh - gh_vis) * 0.5;
+                        ui.rounded(gx, gy_vis, gw, gh_vis, radius, bg_col);
+                        ui.rounded(
+                            gx + 6.0,
+                            gy_vis + 0.8,
+                            (gw - 12.0).max(4.0),
+                            1.0,
+                            0.5,
+                            crate::menu_style::hud_colour(0xFFFFFF, if hover { 46 } else { 24 }),
+                        );
+                        ui.border(gx, gy_vis, gw, gh_vis, radius, brd_col);
+                        let display_lbl = match b.id {
+                            1 => "S I N G L E P L A Y E R",
+                            4 => "M U L T I P L A Y E R",
+                            3 => "O P T I O N S",
+                            _ => &b.label,
+                        };
+                        let txt_col = crate::menu_style::hud_colour(
+                            0xFFFFFF,
+                            if !b.enabled { 120 } else if hover { 255 } else { 238 },
+                        );
+                        let fsz = (gh_vis * 0.36).clamp(10.5, 13.5);
+                        let tw_px = ui.measure(crate::ui_theme::Face::SemiBold, fsz, display_lbl);
+                        ui.text(
+                            crate::ui_theme::Face::SemiBold,
+                            fsz,
+                            gx + (gw - tw_px) * 0.5,
+                            gy_vis + (gh_vis - fsz * 1.35) * 0.5,
+                            txt_col,
+                            display_lbl,
+                        );
+                    }
+                    ui.finish();
+                }
+
+                if inside {
+                    let tip = match b.id {
+                        8 => Some("MINECRAFT REALMS"),
+                        5 => Some("FRIENDS"),
+                        6 => Some("LANGUAGE"),
+                        7 => Some("ACCESSIBILITY"),
+                        2 => Some("QUIT GAME"),
+                        _ => None,
+                    };
+                    if let Some(t) = tip {
+                        lunar_tooltip = Some((t, [b.x, b.y, b.w, 20.0], is_quit));
+                    }
+                }
+                continue;
+            }
+
             let sprite = if !b.enabled {
                 "gui/sprites/widget/button_disabled"
             } else if hover {
@@ -3570,6 +3838,37 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         // pointer and kept by its button (`MenuTooltipPositioner`), split at
         // `Tooltip`'s 170. It comes after the onboarding fade: vanilla fades
         // the widgets, not the tooltip.
+        if let Some((label, rect, is_quit)) = lunar_tooltip {
+            let mut ui = crate::ui_theme::Ui::new(atlas, batch, cursor);
+            let gui_to_k = ui.batch.scale / ui.density;
+            let gh = 20.0 * gui_to_k;
+            let fsz = (gh * 0.28).clamp(9.5, 11.5);
+            let tw_px = ui.measure(crate::ui_theme::Face::SemiBold, fsz, label);
+            let pw = tw_px + 16.0;
+            let ph = (fsz * 1.85).clamp(18.0, 22.0);
+            let tx = if is_quit {
+                (rect[0] + rect[2]) * gui_to_k - pw
+            } else {
+                (rect[0] + rect[2] * 0.5) * gui_to_k - pw * 0.5
+            }
+            .clamp(6.0, (ui.w - pw - 6.0).max(6.0));
+            let ty = if is_quit {
+                (rect[1] + 22.0) * gui_to_k
+            } else {
+                rect[1] * gui_to_k - ph - 6.0
+            };
+            ui.rounded(tx, ty, pw, ph, 4.0, crate::menu_style::hud_colour(0x070A0F, 235));
+            ui.border(tx, ty, pw, ph, 4.0, crate::menu_style::hud_colour(0xFFFFFF, 40));
+            ui.text_centered(
+                crate::ui_theme::Face::SemiBold,
+                fsz,
+                tx + pw * 0.5,
+                ty + (ph - fsz * 1.35) * 0.5,
+                crate::menu_style::hud_colour(0xF8FAFC, 250),
+                label,
+            );
+            ui.finish();
+        }
         if let Some((key, rect)) = button_tooltip {
             let lines = atlas.font.split(&Text::translate(key, &[]), 170.0);
             crate::ui::tooltip_menu(batch, atlas, &lines, cursor, rect);

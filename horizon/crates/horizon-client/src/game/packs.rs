@@ -589,20 +589,37 @@ pub(super) fn stage_pack(
         panorama: Arc::new(panorama.unwrap_or_else(|p| std::panic::resume_unwind(p))),
     };
     progress.set(2);
-    let pack = PackResources::load(
-        &root,
-        assets.clone(),
-        render,
-        res.facts(),
-        context.biomes.clone(),
-        context.light.clone(),
-    )?;
-    let textures = prepare_renderer_textures(&pack);
-    let cem = Arc::new(horizon_client::mobs::cem::CemModels::load(
-        &root,
-        res.mob_types(),
-    ));
-    let block_entity_shapes = res.block_entity_render().shapes_for(&root);
+    let (pack_res, cem, block_entity_shapes) = std::thread::scope(|s| {
+        let cem_h = s.spawn(|| {
+            Arc::new(horizon_client::mobs::cem::CemModels::load(
+                &root,
+                res.mob_types(),
+            ))
+        });
+        let bes_h = s.spawn(|| res.block_entity_render().shapes_for(&root));
+        let pack_res = PackResources::load(
+            &root,
+            assets.clone(),
+            render,
+            res.facts(),
+            context.biomes.clone(),
+            context.light.clone(),
+        )
+        .map(|pack| {
+            let textures = prepare_renderer_textures(&pack);
+            (pack, textures)
+        });
+        (
+            pack_res,
+            cem_h
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            bes_h
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        )
+    });
+    let (pack, textures) = pack_res?;
     progress.set(3);
     Ok(StagedPack {
         root,

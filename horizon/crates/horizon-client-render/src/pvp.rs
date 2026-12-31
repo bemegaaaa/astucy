@@ -730,7 +730,7 @@ impl Tweaks {
 }
 
 /// Chat options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatOptions {
     /// The local time before each message.
     pub timestamps: bool,
@@ -740,6 +740,19 @@ pub struct ChatOptions {
     pub copy: bool,
     /// Ctrl+F in the chat searches the chat's messages.
     pub search: bool,
+    /// Keep up to 10,000 messages / 25,000 lines for infinite upward scrolling.
+    pub infinite_history: bool,
+}
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            timestamps: false,
+            compact: false,
+            copy: true,
+            search: true,
+            infinite_history: true,
+        }
+    }
 }
 impl ChatOptions {
     /// What `chat::Chat` lays its lines out with.
@@ -747,6 +760,7 @@ impl ChatOptions {
         crate::chat::ChatQol {
             timestamps: self.timestamps,
             compact: self.compact,
+            infinite_history: self.infinite_history,
         }
     }
 }

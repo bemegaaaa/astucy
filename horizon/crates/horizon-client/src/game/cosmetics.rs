@@ -424,6 +424,7 @@ struct Said {
     first: Option<Arc<Item>>,
     /// Astucy Wardrobe local cosmetics for the player's own model (works offline & singleplayer).
     own_override: Option<horizon_cosmetics::Worn>,
+    shades_pose: (f32, f32, f32),
 }
 
 impl Said {
@@ -731,7 +732,7 @@ impl Seat {
             let (t, w) = p.at(ticks)?;
             (p.item.vertices > 0).then(|| (p.item.clone(), t, w))
         });
-        let own_ov = (own && said.mine)
+        let own_ov = own
             .then(|| said.own_override.as_ref().filter(|w| !w.is_empty()).cloned())
             .flatten();
         let has_own_ov = own_ov.is_some();
@@ -751,8 +752,9 @@ impl Seat {
                 continue;
             }
             // Covered by gear, or drawn by no bone (a name tag style).
-            // Astucy Wardrobe Back items override the player's cape so wings are never hidden.
-            let is_covered = if has_own_ov && item.slot == Slot::Back {
+            // Astucy Wardrobe Back items override the player's cape so wings are never hidden,
+            // and Astucy Shades always stay visible on the face.
+            let is_covered = if has_own_ov && (item.slot == Slot::Back || item.id == "astucy_shades") {
                 false
             } else {
                 covered(m.gear, item.slot)
@@ -780,6 +782,12 @@ impl Seat {
                 };
                 draw.draw(&mesh, matrix, Look::new(uv), &mut |p| {
                     item.animate(ticks, |name, pose| *p.pose(name) = pose);
+                    if item.id == "astucy_shades" {
+                        let root = p.pose("cosmetic");
+                        root[1] = self.said.shades_pose.0;
+                        root[3] = self.said.shades_pose.1;
+                        root[5] = self.said.shades_pose.2;
+                    }
                     if let (Some((t, w)), Some(e)) = (emoting, &item.emote) {
                         e.pose_props(t, |n| item.rest(n), |n, pose| *p.pose(n) = pose);
                         // Props grow in and shrink out with the emote's blend.
@@ -912,12 +920,28 @@ impl Game<'_> {
         let extras = &self.settings.extras;
         let playing = self.cosmetics.emotes.sending();
         let pull = self.cosmetics.emotes.pull();
+        if let Some(m) = self.player_model.as_ref() {
+            if let Some(skin_key) = m.skin.as_deref()
+                && skin_key != self.pvp.astucy.shades_skin_key
+                && let Some(rgba) = self.skin_downloads.borrow().image(skin_key)
+            {
+                self.pvp.astucy.shades_eye_y = super::astucy_cosmetics::detect_skin_eye_y(rgba);
+                self.pvp.astucy.shades_skin_key = skin_key.to_string();
+            }
+            if self.pvp.astucy.has_shades() {
+                self.pvp
+                    .astucy
+                    .step_shades_motion([m.position.x, m.position.y, m.position.z], m.head_yaw);
+            }
+        }
         let own_override = self.pvp.astucy.equipped_worn();
+        let shades_pose = self.pvp.astucy.shades_pose();
         service(|s| {
             let said = &mut s.said;
             said.settings(extras);
             said.pull = pull;
             said.own_override = own_override;
+            said.shades_pose = shades_pose;
             if said.playing.as_ref().map(|(id, l)| (id.as_str(), *l)) != playing {
                 said.playing = playing.map(|(id, l)| (id.to_owned(), l));
             }

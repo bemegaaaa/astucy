@@ -2707,13 +2707,43 @@ pub fn open_folder(kind: &str) -> Result<(), String> {
     let mc = mc_root();
     let path = match kind {
         "logs" => mc.join("logs"),
-        "mods" => mc.join("astucy-profile").join("mods"),
+        "mods" => mc.join("astucy-profile").join("horizon-mods"),
+        "shaders" => mc.join("astucy-profile").join("shaderpacks"),
+        "resourcepacks" => mc.join("astucy-profile").join("resourcepacks"),
         "versions" => mc.join("versions"),
         "profile" => mc.join("astucy-profile"),
         _ => mc.clone(),
     };
     std::fs::create_dir_all(&path).ok();
     open_path_in_fm(&path)
+}
+
+pub fn open_url_external(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        silence_cmd(&mut c)
+            .spawn()
+            .map_err(|e| format!("abrir url: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("abrir url: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("abrir url: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

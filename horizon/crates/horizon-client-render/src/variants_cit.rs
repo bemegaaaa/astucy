@@ -209,9 +209,14 @@ fn parse_module(root: &Path, rel_path: &str, val: &Value, out: &mut Vec<Rule>) {
         .get("modelPrefix")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let context = val.get("context").and_then(Value::as_str).unwrap_or("item");
+    let context = val
+        .get("context")
+        .or_else(|| val.get("hook"))
+        .and_then(Value::as_str)
+        .unwrap_or("item");
     let mod_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     let params = val.get("parameters").unwrap_or(&Value::Null);
+    let start = out.len();
 
     match (context, mod_type) {
         (_, "predicates") => {
@@ -230,6 +235,20 @@ fn parse_module(root: &Path, rel_path: &str, val: &Value, out: &mut Vec<Rule>) {
             parse_item_durability(root, rel_path, default_ns, prefix, &items, params, out);
         }
         _ => {}
+    }
+
+    let prio_bonus = -val
+        .get("priority")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(-1000, 1000) as i32
+        * 10;
+    let top_pre = val.get("precondition").and_then(Value::as_object);
+    for rule in &mut out[start..] {
+        rule.weight = rule.weight.saturating_add(prio_bonus);
+        if let Some(pre) = top_pre {
+            apply_precondition(pre, rule);
+        }
     }
 }
 
@@ -263,6 +282,48 @@ fn parse_range(v: &Value) -> Option<RangeList> {
     Some(RangeList(vec![(lo, hi)]))
 }
 
+fn apply_precondition(pre: &serde_json::Map<String, Value>, rule: &mut Rule) {
+    for (k, v) in pre {
+        if let Some(ench) = k
+            .strip_prefix("enchantments.")
+            .or_else(|| k.strip_prefix("stored_enchantments."))
+        {
+            rule.enchantments.push(namespaced(ench));
+            if let Some(r) = parse_range(v) {
+                rule.enchantment_levels = Some(r);
+            }
+        } else if k == "damage" {
+            if let Some(ranges) = parse_range(v) {
+                rule.damage = Some(Damage {
+                    ranges,
+                    percent: false,
+                    mask: None,
+                });
+            }
+        } else if k == "stack_size" || k == "count" {
+            rule.stack_size = parse_range(v);
+        } else if k == "display_name" || k == "custom_name" {
+            if let Some(ct) = name_component_test(v) {
+                rule.components.push(ct);
+            }
+        } else {
+            let comp = k.strip_prefix("components.").unwrap_or(k);
+            let mut segs = comp.split('.');
+            if let Some(first) = segs.next() {
+                let path: Vec<String> = segs.map(str::to_owned).collect();
+                if let Some(vt) = value_test_from_json(v) {
+                    rule.components.push(ComponentTest {
+                        source: Source::Component(namespaced(first)),
+                        path,
+                        value: vt,
+                        negate: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn parse_predicates(
     root: &Path,
     rel_path: &str,
@@ -290,45 +351,7 @@ fn parse_predicates(
             texture,
         );
         if let Some(pre) = entry.get("precondition").and_then(Value::as_object) {
-            for (k, v) in pre {
-                if let Some(ench) = k
-                    .strip_prefix("enchantments.")
-                    .or_else(|| k.strip_prefix("stored_enchantments."))
-                {
-                    rule.enchantments.push(namespaced(ench));
-                    if let Some(r) = parse_range(v) {
-                        rule.enchantment_levels = Some(r);
-                    }
-                } else if k == "damage" {
-                    if let Some(ranges) = parse_range(v) {
-                        rule.damage = Some(Damage {
-                            ranges,
-                            percent: false,
-                            mask: None,
-                        });
-                    }
-                } else if k == "stack_size" || k == "count" {
-                    rule.stack_size = parse_range(v);
-                } else if k == "display_name" || k == "custom_name" {
-                    if let Some(ct) = name_component_test(v) {
-                        rule.components.push(ct);
-                    }
-                } else {
-                    let comp = k.strip_prefix("components.").unwrap_or(k);
-                    let mut segs = comp.split('.');
-                    if let Some(first) = segs.next() {
-                        let path: Vec<String> = segs.map(str::to_owned).collect();
-                        if let Some(vt) = value_test_from_json(v) {
-                            rule.components.push(ComponentTest {
-                                source: Source::Component(namespaced(first)),
-                                path,
-                                value: vt,
-                                negate: false,
-                            });
-                        }
-                    }
-                }
-            }
+            apply_precondition(pre, &mut rule);
         }
         out.push(rule);
     }
@@ -628,9 +651,13 @@ fn parse_equippable_durability(
         None => vec!["minecraft", default_ns],
     };
 
+    let (sub_dir, file_prefix) = match raw_prefix.rsplit_once('/') {
+        Some((d, p)) => (format!("{d}/"), p),
+        None => (String::new(), raw_prefix),
+    };
     let mut found: BTreeMap<u32, std::path::PathBuf> = BTreeMap::new();
     for ns in namespaces {
-        let eq_dir = root.join(format!("assets/{ns}/equipment"));
+        let eq_dir = root.join(format!("assets/{ns}/equipment/{sub_dir}"));
         let Ok(entries) = fs::read_dir(&eq_dir) else {
             continue;
         };
@@ -642,7 +669,7 @@ fn parse_equippable_durability(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Some(num_str) = stem.strip_prefix(raw_prefix) else {
+            let Some(num_str) = stem.strip_prefix(file_prefix) else {
                 continue;
             };
             if let Ok(n) = num_str.parse::<u32>() {
@@ -742,34 +769,38 @@ fn parse_item_durability(
         None => vec!["minecraft", default_ns],
     };
 
+    let (sub_dir, file_prefix) = match raw_prefix.rsplit_once('/') {
+        Some((d, p)) => (format!("{d}/"), p),
+        None => (String::new(), raw_prefix),
+    };
     let mut found: BTreeMap<u32, (Option<String>, Option<String>)> = BTreeMap::new();
     for ns in namespaces {
-        let model_dir = root.join(format!("assets/{ns}/models/item"));
+        let model_dir = root.join(format!("assets/{ns}/models/item/{sub_dir}"));
         if let Ok(entries) = fs::read_dir(&model_dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file()
                     && p.extension().is_some_and(|x| x == "json")
                     && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && let Some(num_str) = stem.strip_prefix(raw_prefix)
+                    && let Some(num_str) = stem.strip_prefix(file_prefix)
                     && let Ok(n) = num_str.parse::<u32>()
                 {
-                    let rel = format!("assets/{ns}/models/item/{stem}.json");
+                    let rel = format!("assets/{ns}/models/item/{sub_dir}{stem}.json");
                     found.entry(n).or_default().0 = Some(rel);
                 }
             }
         }
-        let tex_dir = root.join(format!("assets/{ns}/textures/item"));
+        let tex_dir = root.join(format!("assets/{ns}/textures/item/{sub_dir}"));
         if let Ok(entries) = fs::read_dir(&tex_dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file()
                     && p.extension().is_some_and(|x| x == "png")
                     && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && let Some(num_str) = stem.strip_prefix(raw_prefix)
+                    && let Some(num_str) = stem.strip_prefix(file_prefix)
                     && let Ok(n) = num_str.parse::<u32>()
                 {
-                    let rel = format!("assets/{ns}/textures/item/{stem}.png");
+                    let rel = format!("assets/{ns}/textures/item/{sub_dir}{stem}.png");
                     found.entry(n).or_default().1 = Some(rel);
                 }
             }
@@ -994,6 +1025,118 @@ mod tests {
                 .as_deref(),
             Some("entity/equipment/humanoid/netherite")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_hook_equippable_and_nested_item_durability_with_precondition_and_priority() {
+        let root = temp_root("hook_p5");
+        let vcit = root.join("assets/mega/variants-cit/modules");
+        let eq_dir = root.join("assets/minecraft/equipment");
+        let hum_dir = root.join("assets/minecraft/textures/entity/equipment/humanoid");
+        let leg_dir = root.join("assets/minecraft/textures/entity/equipment/humanoid_leggings");
+        let inv_p5 = root.join("assets/minecraft/models/item/armor/p5");
+        let inv_norm = root.join("assets/minecraft/models/item/armor/normal");
+        fs::create_dir_all(&vcit).unwrap();
+        fs::create_dir_all(&eq_dir).unwrap();
+        fs::create_dir_all(&hum_dir).unwrap();
+        fs::create_dir_all(&leg_dir).unwrap();
+        fs::create_dir_all(&inv_p5).unwrap();
+        fs::create_dir_all(&inv_norm).unwrap();
+
+        fs::write(hum_dir.join("netherite_p5_dur_100.png"), b"png").unwrap();
+        fs::write(leg_dir.join("netherite_p5_dur_100.png"), b"png").unwrap();
+        fs::write(hum_dir.join("netherite_dur_100.png"), b"png").unwrap();
+        fs::write(leg_dir.join("netherite_dur_100.png"), b"png").unwrap();
+        fs::write(
+            eq_dir.join("netherite_p5_dur_100.json"),
+            r#"{"layers":{"humanoid":[{"texture":"minecraft:netherite_p5_dur_100"}],"humanoid_leggings":[{"texture":"minecraft:netherite_p5_dur_100"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            eq_dir.join("netherite_dur_100.json"),
+            r#"{"layers":{"humanoid":[{"texture":"minecraft:netherite_dur_100"}],"humanoid_leggings":[{"texture":"minecraft:netherite_dur_100"}]}}"#,
+        )
+        .unwrap();
+        fs::write(inv_p5.join("netherite_chestplate_dur_100.json"), r#"{"parent":"minecraft:item/generated"}"#).unwrap();
+        fs::write(inv_norm.join("netherite_chestplate_dur_100.json"), r#"{"parent":"minecraft:item/generated"}"#).unwrap();
+
+        fs::write(
+            vcit.join("armor_netherite_p5_3d.json"),
+            r#"{
+                "type": "durability",
+                "priority": -10,
+                "items": ["minecraft:netherite_chestplate"],
+                "precondition": { "enchantments.minecraft:protection": { "greater_or_equals": 5 } },
+                "modelPrefix": "netherite_p5_dur_",
+                "parameters": { "scale": 100 },
+                "hook": "equippable"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            vcit.join("armor_netherite_3d.json"),
+            r#"{
+                "type": "durability",
+                "priority": 10,
+                "items": ["minecraft:netherite_chestplate"],
+                "modelPrefix": "netherite_dur_",
+                "parameters": { "scale": 100 },
+                "hook": "equippable"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            vcit.join("armor_netherite_p5_chestplate_inv.json"),
+            r#"{
+                "type": "durability",
+                "priority": -10,
+                "items": ["minecraft:netherite_chestplate"],
+                "precondition": { "enchantments.minecraft:protection": { "greater_or_equals": 5 } },
+                "modelPrefix": "armor/p5/netherite_chestplate_dur_",
+                "parameters": { "scale": 100 },
+                "hook": "item_model"
+            }"#,
+        )
+        .unwrap();
+
+        let mut rules = load_rules(&root);
+        rules.sort_by(Rule::priority);
+        assert_eq!(rules.len(), 3);
+        let cit = CitRules::new(rules);
+
+        let mut chest_p5 = ItemStack::new("minecraft:netherite_chestplate", 1);
+        chest_p5
+            .data_mut()
+            .enchantments
+            .push(("minecraft:protection".into(), 5));
+
+        let armor_idx = cit.select(Kind::Armor, &chest_p5, Hand::Main, 592).unwrap();
+        assert_eq!(
+            crate::cit_armor::layer_sprite(&cit.rules[armor_idx], "minecraft:netherite", false, false)
+                .as_deref(),
+            Some("entity/equipment/humanoid/netherite_p5_dur_100")
+        );
+
+        let item_idx = cit.select(Kind::Item, &chest_p5, Hand::Main, 592).unwrap();
+        assert_eq!(
+            cit.rules[item_idx].model.as_deref(),
+            Some("assets/minecraft/models/item/armor/p5/netherite_chestplate_dur_100.json")
+        );
+
+        let mut chest_p4 = ItemStack::new("minecraft:netherite_chestplate", 1);
+        chest_p4
+            .data_mut()
+            .enchantments
+            .push(("minecraft:protection".into(), 4));
+        let norm_idx = cit.select(Kind::Armor, &chest_p4, Hand::Main, 592).unwrap();
+        assert_eq!(
+            crate::cit_armor::layer_sprite(&cit.rules[norm_idx], "minecraft:netherite", false, false)
+                .as_deref(),
+            Some("entity/equipment/humanoid/netherite_dur_100")
+        );
+        assert!(cit.select(Kind::Item, &chest_p4, Hand::Main, 592).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

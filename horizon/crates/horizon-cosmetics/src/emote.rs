@@ -25,7 +25,7 @@ pub const MAX_ROOT_TURN: f32 = 720.0;
 /// How far a key may move a bone or prop from its rest (pixels), and the whole body (a hop of a
 /// block at most).
 pub const MAX_MOVE: f32 = 8.0;
-pub const MAX_ROOT_MOVE: f32 = 16.0;
+pub const MAX_ROOT_MOVE: f32 = 24.0;
 
 /// The player model's bones an emote poses, in the order `Emote::pose_body` takes them.
 pub const BODY: [Bone; 6] = [
@@ -37,7 +37,7 @@ pub const BODY: [Bone; 6] = [
     Bone::LeftLeg,
 ];
 
-/// The root's pivot: the feet, 24 pixels below the neck in the player model's space (y down).
+#[cfg(test)]
 const FEET: Vec3 = Vec3::new(0.0, 24.0, 0.0);
 
 /// What a track moves.
@@ -357,8 +357,13 @@ impl Emote {
             let s = root.sample(t, self.length, self.looping);
             let turn = quat(s.rotation);
             let shift = Vec3::from_array(s.offset);
+            // Grounded turns pivot about the feet (`y=24`); airborne jumps/flips
+            // smoothly shift the pivot to the hips (`y=12`) so flips spin mid-air
+            // instead of swinging the model underground.
+            let air = ((-shift.y).clamp(0.0, 6.0)) / 6.0;
+            let pivot = Vec3::new(0.0, 24.0 - 12.0 * air, 0.0);
             for p in &mut target {
-                let at = FEET + turn * (Vec3::new(p[0], p[1], p[2]) - FEET) + shift;
+                let at = pivot + turn * (Vec3::new(p[0], p[1], p[2]) - pivot) + shift;
                 let (z, y, x) = (turn * quat([p[3], p[4], p[5]])).to_euler(EulerRot::ZYX);
                 p[..6].copy_from_slice(&[at.x, at.y, at.z, x, y, z]);
             }

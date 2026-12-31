@@ -11,7 +11,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Response, RichText,
     Rounding, ScrollArea, Sense, Stroke, Vec2,
 };
-use launcher_lib::{auth, engine, profile};
+use launcher_lib::{auth, engine, horizon_mods, profile};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -119,8 +119,17 @@ enum Msg {
     LoginDone(Result<(), String>),
     Modrinth(Result<Vec<profile::SearchHit>, String>),
     ModInstalled(Result<String, String>),
+    RegistryLoaded(Result<Vec<horizon_mods::RegistryProject>, String>),
+    RegistryInstalled(Result<String, String>),
     UpdateCheck(Result<engine::UpdateReport, String>),
     SysInfo(Value),
+    BootLoaded {
+        accounts: Vec<auth::AccountView>,
+        account_idx: usize,
+        installed: Vec<Installed>,
+        mods: Vec<ModFile>,
+        reg_installed: Vec<horizon_mods::InstalledItem>,
+    },
 }
 
 struct Login {
@@ -198,6 +207,15 @@ struct App {
     update_checking: bool,
     update_restart_needed: bool,
     update_latest_tag: String,
+
+    reg_projects: Vec<horizon_mods::RegistryProject>,
+    reg_loaded: bool,
+    reg_busy: bool,
+    reg_err: Option<String>,
+    reg_filter: u8,
+    reg_query: String,
+    reg_installing: Option<String>,
+    installed_items: Vec<horizon_mods::InstalledItem>,
 }
 
 impl App {
@@ -223,8 +241,8 @@ impl App {
         let pal = palette(light);
         apply_visuals(&cc.egui_ctx, pal);
 
-        let accounts = auth::auth_accounts();
-        let account_idx = accounts.iter().position(|a| a.default).unwrap_or(0);
+        let accounts = Vec::new();
+        let account_idx = 0;
 
         let mut app = Self {
             pane: match std::env::var("ASTUCY_PANE").as_deref() {
@@ -307,6 +325,14 @@ impl App {
             update_checking: true,
             update_restart_needed: false,
             update_latest_tag: String::new(),
+            reg_projects: Vec::new(),
+            reg_loaded: false,
+            reg_busy: false,
+            reg_err: None,
+            reg_filter: 0,
+            reg_query: String::new(),
+            reg_installing: None,
+            installed_items: Vec::new(),
             login: Login {
                 open: false,
                 busy: false,
@@ -320,6 +346,27 @@ impl App {
             sys: None,
         };
 
+        let tx_boot = tx.clone();
+        let ver_boot = app.version.clone();
+        std::thread::spawn(move || {
+            let accounts = auth::auth_accounts();
+            let account_idx = accounts.iter().position(|a| a.default).unwrap_or(0);
+            let installed = scan_installed();
+            let sel_ver = if ver_boot.is_empty() || !installed.iter().any(|v| v.name == ver_boot) {
+                installed.first().map(|v| v.name.clone()).unwrap_or(ver_boot)
+            } else {
+                ver_boot
+            };
+            let mods = scan_mods(&sel_ver);
+            let reg_installed = horizon_mods::list_installed();
+            let _ = tx_boot.send(Msg::BootLoaded {
+                accounts,
+                account_idx,
+                installed,
+                mods,
+                reg_installed,
+            });
+        });
         let tx_upd = tx.clone();
         std::thread::spawn(move || {
             let _ = tx_upd.send(Msg::UpdateCheck(engine::check_github_updates()));
@@ -328,8 +375,6 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx_sys.send(Msg::SysInfo(engine::system_info()));
         });
-        app.refresh_installed();
-        app.refresh_mods();
         app.spawn_catalog(false);
 
         if std::env::args().any(|a| a == "--play" || a == "-p") {
@@ -815,6 +860,27 @@ impl App {
                         Err(e) => self.toast(e, true),
                     }
                 }
+                Msg::RegistryLoaded(r) => {
+                    self.reg_busy = false;
+                    self.reg_loaded = true;
+                    match r {
+                        Ok(list) => {
+                            self.reg_err = None;
+                            self.reg_projects = list;
+                        }
+                        Err(e) => self.reg_err = Some(e),
+                    }
+                }
+                Msg::RegistryInstalled(r) => {
+                    self.reg_installing = None;
+                    match r {
+                        Ok(msg) => {
+                            self.toast(msg, false);
+                            self.installed_items = horizon_mods::list_installed();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
                 Msg::InstalledDone(r) => {
                     self.install_id = None;
                     match r {
@@ -866,6 +932,26 @@ impl App {
                 }
                 Msg::SysInfo(v) => {
                     self.sys = Some(v);
+                }
+                Msg::BootLoaded {
+                    accounts,
+                    account_idx,
+                    installed,
+                    mods,
+                    reg_installed,
+                } => {
+                    self.accounts = accounts;
+                    self.account_idx = account_idx;
+                    self.installed = installed;
+                    if self.version.is_empty()
+                        || !self.installed.iter().any(|v| v.name == self.version)
+                    {
+                        if let Some(v) = self.installed.first() {
+                            self.version = v.name.clone();
+                        }
+                    }
+                    self.mods = mods;
+                    self.installed_items = reg_installed;
                 }
                 Msg::LoginCode(r) => match r {
                     Ok(v) => {
@@ -1777,69 +1863,297 @@ impl App {
         }
     }
 
+    fn ensure_registry_loaded(&mut self, force: bool) {
+        if self.reg_busy || (self.reg_loaded && !force) {
+            return;
+        }
+        self.reg_busy = true;
+        self.reg_err = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = horizon_mods::fetch_registry();
+            let _ = tx.send(Msg::RegistryLoaded(res));
+        });
+    }
+
     fn mods(&mut self, ui: &mut egui::Ui) {
+        self.ensure_registry_loaded(false);
         let p = self.pal;
-        let is_189 = self.version.starts_with("1.8.9");
-        let ver_tag = if is_189 { "1.8.9 (Beta)" } else { "26.3" };
+
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                text(ui, "Addons", 26.0, p.text, true);
+                text(ui, "Mods", 26.0, p.text, true);
                 ui.add_space(3.0);
                 text(
                     ui,
-                    &format!("{ver_tag} — módulos integrados ao Astucy Client (sincronizados com R-SHIFT)."),
+                    "Catálogo oficial do Horizon (playhorizon.dev/mods) · instale em 1 clique.",
                     11.5,
                     p.dim,
                     false,
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let folder_kind = match self.reg_filter {
+                    1 => "shaders",
+                    2 => "resourcepacks",
+                    _ => "mods",
+                };
                 if chip_button(ui, "Abrir pasta", p).clicked() {
-                    let _ = engine::open_folder("mods");
+                    let _ = engine::open_folder(folder_kind);
+                }
+                ui.add_space(6.0);
+                if chip_button(ui, "Atualizar", p).clicked() {
+                    self.installed_items = horizon_mods::list_installed();
+                    self.ensure_registry_loaded(true);
                 }
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        const RUST_ADDONS: &[(&str, &str, &str, bool)] = &[
-            ("modmenu", "Mod Menu", "Lista de módulos e configs no menu R-SHIFT", false),
-            ("mousetweaks", "Mouse Tweaks", "Arrastar itens rápido e scroll no inventário/baús", false),
-            ("cit", "CIT Resewn (CIT)", "Texturas customizadas de itens/armaduras estilo OptiFine (CIT)", true),
-            ("combat18", "1.8.9 Combat", "Combate clássico 1.8.9 (sem cooldown, sword block-hit e knockback 1.8)", false),
-            ("healthtag", "Player Health (Corações)", "Mostra corações de vida em cima da cabeça dos players (ajustável no R-SHIFT)", false),
-            ("blur", "Motion Blur", "Desfoque suave ao girar a câmera", false),
-            ("fullbright", "Fullbright", "Brilho máximo em cavernas e à noite", false),
-            ("zoom", "Zoom (C)", "Zoom suave segurando a tecla C", false),
-            ("crosshair", "Custom Crosshair", "Mira pixelada customizável no R-SHIFT", false),
-            ("viewmodel", "Viewmodel", "Escala e posição da mão/escudo/totem", false),
-            ("target", "Target HUD", "HUD com vida e info do alvo na mira", false),
-        ];
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for &(id, title, desc, def_on) in RUST_ADDONS {
-                if id == "combat18" && !is_189 {
-                    continue;
+        ui.horizontal(|ui| {
+            for (idx, lbl) in [
+                (0_u8, "Mods (.hmod)"),
+                (1_u8, "Shaders"),
+                (2_u8, "Texturas"),
+                (3_u8, "Instalados"),
+            ] {
+                let active = self.reg_filter == idx;
+                let btn = egui::Button::new(
+                    RichText::new(lbl)
+                        .size(12.0)
+                        .strong()
+                        .color(if active { p.accent_ink } else { p.dim }),
+                )
+                .fill(if active { p.accent } else { p.surface2 })
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(104.0, 30.0));
+                if ui.add(btn).clicked() {
+                    self.reg_filter = idx;
+                    self.installed_items = horizon_mods::list_installed();
                 }
-                let on = profile::rust_addon_enabled(id, def_on);
+                ui.add_space(4.0);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.reg_query)
+                        .hint_text("Pesquisar mods, shaders, texturas…")
+                        .desired_width(240.0),
+                );
+            });
+        });
+        ui.add_space(12.0);
+
+        let q = self.reg_query.trim().to_ascii_lowercase();
+
+        if self.reg_filter == 3 {
+            let items = self.installed_items.clone();
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let filtered: Vec<_> = items
+                    .into_iter()
+                    .filter(|it| q.is_empty() || it.id.to_ascii_lowercase().contains(&q))
+                    .collect();
+                if filtered.is_empty() {
+                    Frame::none()
+                        .fill(p.surface)
+                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0_f32, p.line))
+                        .inner_margin(Margin::symmetric(18.0, 16.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            text(ui, "Nenhum mod, shader ou textura instalado.", 12.5, p.dim, false);
+                        });
+                    return;
+                }
+                for item in filtered {
+                    Frame::none()
+                        .fill(p.surface)
+                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0_f32, p.line))
+                        .inner_margin(Margin::symmetric(16.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        text(ui, &item.id, 12.5, p.name, true);
+                                        ui.add_space(6.0);
+                                        let kind_lbl = match item.kind.as_str() {
+                                            "shader" => "shader",
+                                            "resourcepack" => "textura",
+                                            _ => ".hmod",
+                                        };
+                                        chip(ui, kind_lbl, p);
+                                    });
+                                    let kb = (item.bytes / 1024).max(1);
+                                    text(ui, &format!("{} · {} KB", item.file_name, kb), 10.5, p.faint, false);
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if chip_button(ui, "Remover", p).clicked() {
+                                        if let Err(e) = horizon_mods::remove_installed(
+                                            &item.kind,
+                                            &item.file_name,
+                                            &item.id,
+                                        ) {
+                                            self.toast(e, true);
+                                        } else {
+                                            self.installed_items = horizon_mods::list_installed();
+                                            self.toast(format!("{} removido.", item.id), false);
+                                        }
+                                    }
+                                    if item.kind == "mod" {
+                                        ui.add_space(8.0);
+                                        if switch(ui, item.enabled, p).clicked() {
+                                            if let Err(e) = horizon_mods::toggle_hmod(&item.id) {
+                                                self.toast(e, true);
+                                            } else {
+                                                self.installed_items = horizon_mods::list_installed();
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            });
+            return;
+        }
+
+        if self.reg_busy && self.reg_projects.is_empty() {
+            text(ui, "Carregando catálogo de playhorizon.dev/mods…", 12.5, p.dim, false);
+            return;
+        }
+        if let Some(err) = &self.reg_err
+            && self.reg_projects.is_empty()
+        {
+            text(ui, err, 12.0, Color32::from_rgb(239, 68, 68), false);
+            return;
+        }
+
+        let projects: Vec<horizon_mods::RegistryProject> = self
+            .reg_projects
+            .iter()
+            .filter(|proj| match self.reg_filter {
+                1 => matches!(proj.kind.as_str(), "shader" | "shaderpack"),
+                2 => proj.kind == "resourcepack",
+                _ => matches!(proj.kind.as_str(), "mod" | "native-mod"),
+            })
+            .filter(|proj| {
+                q.is_empty()
+                    || proj.name.to_ascii_lowercase().contains(&q)
+                    || proj.summary.to_ascii_lowercase().contains(&q)
+                    || proj.id.to_ascii_lowercase().contains(&q)
+            })
+            .take(60)
+            .cloned()
+            .collect();
+
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if projects.is_empty() {
+                text(ui, "Nenhum resultado encontrado.", 12.0, p.dim, false);
+                return;
+            }
+            for proj in projects {
+                let is_installed = self.installed_items.iter().any(|it| {
+                    it.id.eq_ignore_ascii_case(&proj.id)
+                        || it.file_name.eq_ignore_ascii_case(&proj.file_name)
+                });
+                let is_installing = self.reg_installing.as_deref() == Some(proj.id.as_str());
+                let icon_tex = self.icon(ui.ctx(), proj.icon.clone());
+
                 Frame::none()
                     .fill(p.surface)
                     .rounding(Rounding::same(12.0))
                     .stroke(Stroke::new(1.0_f32, p.line))
-                    .inner_margin(Margin::symmetric(16.0, 10.0))
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let (ico_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                            if let Some(tex) = icon_tex {
+                                ui.painter().image(
+                                    tex.id(),
+                                    ico_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter()
+                                    .rect_filled(ico_rect, Rounding::same(8.0), p.surface2);
+                                let letter = proj
+                                    .name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('H')
+                                    .to_ascii_uppercase()
+                                    .to_string();
+                                ui.painter().text(
+                                    ico_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    letter,
+                                    FontId::new(14.0, FontFamily::Name("dmb".into())),
+                                    p.dim,
+                                );
+                            }
+                            ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    text(ui, title, 12.5, p.name, true);
+                                    text(ui, &proj.name, 13.0, p.name, true);
                                     ui.add_space(6.0);
-                                    chip(ui, "rust", p);
+                                    chip(
+                                        ui,
+                                        if proj.kind == "native-mod" {
+                                            "nativo"
+                                        } else {
+                                            &proj.version
+                                        },
+                                        p,
+                                    );
+                                    ui.add_space(4.0);
+                                    let dl = pretty_count(proj.downloads);
+                                    text(
+                                        ui,
+                                        &format!("{} · {} downloads", proj.author, dl),
+                                        10.0,
+                                        p.faint,
+                                        false,
+                                    );
                                 });
-                                text(ui, desc, 10.5, p.faint, false);
+                                let desc = if proj.summary.chars().count() > 92 {
+                                    let mut s: String = proj.summary.chars().take(90).collect();
+                                    s.push('…');
+                                    s
+                                } else {
+                                    proj.summary.clone()
+                                };
+                                text(ui, &desc, 10.5, p.dim, false);
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if switch(ui, on, p).clicked() {
-                                    if let Err(e) = profile::set_rust_addon_enabled(id, !on) {
-                                        self.toast(e, true);
+                                if is_installed {
+                                    chip(ui, "Instalado ✓", p);
+                                } else if is_installing {
+                                    chip(ui, "Baixando…", p);
+                                } else {
+                                    let lbl = if proj.kind == "native-mod" {
+                                        "Abrir"
+                                    } else {
+                                        "Instalar"
+                                    };
+                                    if accent_button(ui, lbl, p).clicked()
+                                        && self.reg_installing.is_none()
+                                    {
+                                        self.reg_installing = Some(proj.id.clone());
+                                        let tx = self.tx.clone();
+                                        let p_clone = proj.clone();
+                                        std::thread::spawn(move || {
+                                            let res = horizon_mods::install_project(&p_clone);
+                                            let _ = tx.send(Msg::RegistryInstalled(res));
+                                        });
                                     }
                                 }
                             });
@@ -4181,13 +4495,24 @@ fn app_icon() -> egui::IconData {
     let bytes = include_bytes!("../../../../branding/kit/astucy-app-icon-512.png");
     match decode_png(bytes) {
         Some(img) => {
-            let (w, h) = (img.size[0] as u32, img.size[1] as u32);
-            let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
-            for c in &img.pixels {
-                let [r, g, b, a] = c.to_array();
-                rgba.extend_from_slice(&[r, g, b, a]);
+            let (sw, sh) = (img.size[0], img.size[1]);
+            // Downsample to 64x64 at startup for instant window creation
+            let tw = sw.min(64);
+            let th = sh.min(64);
+            let mut rgba = Vec::with_capacity(tw * th * 4);
+            for y in 0..th {
+                let sy = y * sh / th;
+                for x in 0..tw {
+                    let sx = x * sw / tw;
+                    let [r, g, b, a] = img.pixels[sy * sw + sx].to_array();
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
             }
-            egui::IconData { width: w, height: h, rgba }
+            egui::IconData {
+                width: tw as u32,
+                height: th as u32,
+                rgba,
+            }
         }
         None => egui::IconData::default(),
     }

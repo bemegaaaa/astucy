@@ -140,6 +140,9 @@ pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
 }
 /// The atlas slot the minimap extra draws into.
 pub const MINIMAP_SPRITE: &str = "horizon/minimap";
+/// The atlas slot for Astucy Dynamic Island album cover art (64x64 RGBA).
+pub const ALBUM_ART_SPRITE: &str = "astucy/album_art";
+pub const ALBUM_ART_SIZE: u32 = 64;
 /// A mod's own image (`native_mod_image`), drawn with `native_sprite`; big
 /// enough for a world map's 1024 blocks at a block a pixel.
 pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
@@ -916,6 +919,13 @@ impl HudAtlas {
             MINIMAP_SPRITE.into(),
             crate::minimap::SIZE as u32,
             crate::minimap::SIZE as u32,
+            Vec::new(),
+        ));
+        // Astucy Dynamic Island album cover art (game/dynamic_island.rs).
+        images.push((
+            ALBUM_ART_SPRITE.into(),
+            ALBUM_ART_SIZE,
+            ALBUM_ART_SIZE,
             Vec::new(),
         ));
         // A mod's own image (native `mod_image`), only when a mod is loaded.

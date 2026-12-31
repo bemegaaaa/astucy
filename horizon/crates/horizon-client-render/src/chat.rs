@@ -236,12 +236,23 @@ struct Line {
 }
 
 /// PvP & HUD's chat options (`pvp::ChatQol`): each changes the lines, so a change rewraps them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatQol {
     /// Each message starts with the local time it came in.
     pub timestamps: bool,
     /// A message equal to the one before it raises that one's count ("(x3)") instead of adding lines.
     pub compact: bool,
+    /// Keep up to 10,000 messages / 25,000 wrapped lines instead of Minecraft's 100-line cap.
+    pub infinite_history: bool,
+}
+impl Default for ChatQol {
+    fn default() -> Self {
+        Self {
+            timestamps: false,
+            compact: false,
+            infinite_history: true,
+        }
+    }
 }
 /// Whether `next` repeats `last`: the same text, kind and tag, neither one signed (a server may
 /// delete a signed message by itself).
@@ -481,7 +492,8 @@ impl Chat {
         }
         message.wrapped = self.add_lines(font, &message, focused);
         self.messages.insert(0, message);
-        self.messages.truncate(100);
+        let msg_cap = if self.qol.infinite_history { 10_000 } else { 100 };
+        self.messages.truncate(msg_cap);
     }
     fn now(&self) -> (u8, u8) {
         #[cfg(test)]
@@ -525,7 +537,8 @@ impl Chat {
                 },
             );
         }
-        self.lines.truncate(100);
+        let line_cap = if self.qol.infinite_history { 25_000 } else { 100 };
+        self.lines.truncate(line_cap);
         count
     }
     /// What a message's lines wrap (ComponentRenderUtils.wrapComponents):

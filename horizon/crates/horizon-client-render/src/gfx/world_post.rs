@@ -33,6 +33,13 @@ struct History {
     show: [wgpu::BindGroup; 2],
 }
 
+/// `world_post.wgsl`'s `ColorGrade`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ColorGradeUniform {
+    params: [f32; 4],
+}
+
 /// `world_post.wgsl`'s `Taa`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -172,6 +179,9 @@ pub struct Post {
     taa_previous: Option<(DMat4, DVec3)>,
     taa_this_frame: TaaUniform,
     light_key: Option<(bool, [f32; 4], [f32; 4], [[f32; 4]; 2])>,
+    color_grade_buf: wgpu::Buffer,
+    color_grade_group: wgpu::BindGroup,
+    pub color_grade: [f32; 4],
 }
 
 impl Post {
@@ -212,9 +222,46 @@ impl Post {
             count: None,
         };
         let float = wgpu::TextureSampleType::Float { filterable: true };
+        let color_grade_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Horizon color grade bindings"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let color_grade_default = [1.0_f32, 0.0, 1.0, 0.0];
+        let color_grade_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Horizon color grade"),
+            size: std::mem::size_of::<ColorGradeUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        color_grade_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("color grade buffer mapped")
+            .copy_from_slice(bytemuck::bytes_of(&ColorGradeUniform {
+                params: color_grade_default,
+            }));
+        color_grade_buf.unmap();
+        let color_grade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Horizon color grade"),
+            layout: &color_grade_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: color_grade_buf.as_entire_binding(),
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Horizon post"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&color_grade_layout)],
             ..Default::default()
         });
         let pipeline = |entry: &str, layout: &wgpu::PipelineLayout, format| {
@@ -352,6 +399,44 @@ impl Post {
             taa_previous: None,
             taa_this_frame: bytemuck::Zeroable::zeroed(),
             light_key: None,
+            color_grade_buf,
+            color_grade_group,
+            color_grade: color_grade_default,
+        }
+    }
+
+    pub fn color_grade_active(&self) -> bool {
+        (self.color_grade[0] - 1.0).abs() > 0.005
+            || self.color_grade[1].abs() > 0.005
+            || (self.color_grade[2] - 1.0).abs() > 0.005
+            || self.color_grade[3].abs() > 0.005
+    }
+
+    pub fn set_color_grade(
+        &mut self,
+        queue: &wgpu::Queue,
+        saturation: f32,
+        vibrance: f32,
+        contrast: f32,
+        brightness: f32,
+    ) {
+        let next = [
+            saturation.clamp(0.0, 2.2),
+            vibrance.clamp(0.0, 1.0),
+            contrast.clamp(0.7, 1.4),
+            brightness.clamp(-0.25, 0.25),
+        ];
+        if next
+            .iter()
+            .zip(self.color_grade)
+            .any(|(a, b)| (a - b).abs() > 0.001)
+        {
+            self.color_grade = next;
+            queue.write_buffer(
+                &self.color_grade_buf,
+                0,
+                bytemuck::bytes_of(&ColorGradeUniform { params: next }),
+            );
         }
     }
 
@@ -452,7 +537,12 @@ impl Post {
         window: [u32; 2],
         always: bool,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
-        if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
+        if self.scale == 1.0
+            && !self.antialias
+            && !self.taa_on
+            && !self.color_grade_active()
+            && !always
+        {
             self.target = None;
             return None;
         }
@@ -498,7 +588,12 @@ impl Post {
                 error.map_or_else(String::new, |e| e.to_string())
             );
             self.scale = reduced;
-            if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
+            if self.scale == 1.0
+                && !self.antialias
+                && !self.taa_on
+                && !self.color_grade_active()
+                && !always
+            {
                 return None;
             }
         }
@@ -718,6 +813,7 @@ impl Post {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
+        pass.set_bind_group(1, &self.color_grade_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

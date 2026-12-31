@@ -102,6 +102,14 @@ impl Game<'_> {
         if let Some(r) = self.astucy_blur_radius() {
             return Some(r);
         }
+        if self
+            .title
+            .as_ref()
+            .is_some_and(|t| matches!(t.mode, horizon_client::title::Mode::Main))
+            && horizon_client::menu_style::get().fonts.is_some()
+        {
+            return Some(16.0);
+        }
         let blurred = self.remote_loading()
             || self.title.as_ref().is_some_and(|t| {
                 matches!(self.screen, Screen::Options | Screen::Win)

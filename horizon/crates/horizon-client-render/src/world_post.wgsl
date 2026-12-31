@@ -4,6 +4,13 @@
 @group(0) @binding(0) var world: texture_2d<f32>;
 @group(0) @binding(1) var world_sampler: sampler;
 
+struct ColorGrade {
+    // x: saturation (1.0 = neutral, 0.0..2.2), y: vibrance (0.0..1.0),
+    // z: contrast (1.0 = neutral, 0.7..1.4), w: brightness (0.0 = neutral)
+    params: vec4<f32>,
+};
+@group(1) @binding(0) var<uniform> color_grade: ColorGrade;
+
 struct PostOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -17,13 +24,34 @@ struct PostOut {
     return out;
 }
 
-@fragment fn fs_copy(in: PostOut) -> @location(0) vec4<f32> {
-    // The alpha carries the emissive mark through to HDR output (hdr.wgsl).
-    return textureSampleLevel(world, world_sampler, in.uv, 0.0);
-}
-
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+fn grade_color(rgb: vec3<f32>) -> vec3<f32> {
+    var c = rgb;
+    if abs(color_grade.params.y) > 0.001 {
+        let l = luma(c);
+        let max_c = max(c.r, max(c.g, c.b));
+        let min_c = min(c.r, min(c.g, c.b));
+        let sat = clamp(max_c - min_c, 0.0, 1.0);
+        let vib = color_grade.params.y * (1.0 - sat);
+        c = mix(vec3(l), c, 1.0 + vib);
+    }
+    if abs(color_grade.params.x - 1.0) > 0.001 {
+        let l = luma(c);
+        c = mix(vec3(l), c, color_grade.params.x);
+    }
+    if abs(color_grade.params.z - 1.0) > 0.001 || abs(color_grade.params.w) > 0.001 {
+        c = (c - 0.5) * color_grade.params.z + 0.5 + color_grade.params.w;
+    }
+    return max(c, vec3(0.0));
+}
+
+@fragment fn fs_copy(in: PostOut) -> @location(0) vec4<f32> {
+    // The alpha carries the emissive mark through to HDR output (hdr.wgsl).
+    let sample = textureSampleLevel(world, world_sampler, in.uv, 0.0);
+    return vec4(grade_color(sample.rgb), sample.a);
 }
 
 // FXAA 3.11 (console quality): blend along the local edge direction.
@@ -51,9 +79,9 @@ fn luma(c: vec3<f32>) -> f32 {
         + textureSampleLevel(world, world_sampler, in.uv + dir * 0.5, 0.0).rgb);
     let lb = luma(b);
     if lb < lo || lb > hi {
-        return vec4(a, centre.a);
+        return vec4(grade_color(a), centre.a);
     }
-    return vec4(b, centre.a);
+    return vec4(grade_color(b), centre.a);
 }
 
 // Contrast-adaptive sharpening (after AMD's CAS) of TAA's upscaled picture: each
@@ -79,7 +107,7 @@ override sharpness: f32 = 0.85;
     let lobe = -sqrt(room) * 0.2 * sharpness;
     let sharp = (c + lobe * (n + s + w + e)) / (1.0 + 4.0 * lobe);
     // The alpha carries the emissive mark through to HDR output (hdr.wgsl).
-    return vec4(clamp(sharp, lo, hi), centre.a);
+    return vec4(grade_color(clamp(sharp, lo, hi)), centre.a);
 }
 
 // TAA (`world_post.rs`): blend this frame into the history, reprojected from the

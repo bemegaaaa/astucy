@@ -180,6 +180,8 @@ enum Key {
     Corner(u16, bool),
     /// Official Astucy app icon PNG.
     AppLogo,
+    /// Pure-white cutout of the Astucy mark with dark backdrop removed.
+    AppLogoMark,
 }
 #[derive(Clone, Copy)]
 struct Cached {
@@ -311,6 +313,50 @@ impl Cache {
         }
         rect
     }
+    fn app_logo_mark(&mut self, atlas: &HudAtlas) -> Option<Rect> {
+        if let Some(c) = self.entries.get(&Key::AppLogoMark) {
+            return c.rect;
+        }
+        static MARK_RGBA: std::sync::OnceLock<(u32, u32, Vec<u8>)> = std::sync::OnceLock::new();
+        let (w, h, rgba) = MARK_RGBA.get_or_init(|| {
+            let bytes: &[u8] = include_bytes!("../../../../launcher/src-tauri/icons/128x128.png");
+            let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+            let mut reader = dec.read_info().expect("valid astucy logo png");
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(128 * 128 * 4)];
+            let info = reader.next_frame(&mut buf).expect("decode astucy logo frame");
+            buf.truncate(info.buffer_size());
+            let rgba_raw = match info.color_type {
+                png::ColorType::GrayscaleAlpha => buf
+                    .chunks_exact(2)
+                    .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                    .collect(),
+                _ => buf,
+            };
+            let mut out = Vec::with_capacity(rgba_raw.len());
+            for p in rgba_raw.chunks_exact(4) {
+                let lum = f32::from(p[0]) * 0.299
+                    + f32::from(p[1]) * 0.587
+                    + f32::from(p[2]) * 0.114;
+                let mask = ((lum - 42.0) / 110.0).clamp(0.0, 1.0);
+                let out_a = (mask * f32::from(p[3])).round().clamp(0.0, 255.0) as u8;
+                out.extend_from_slice(&[255, 255, 255, out_a]);
+            }
+            (info.width, info.height, out)
+        });
+        let rect = self.upload_rgba(atlas, *w, *h, rgba.clone());
+        if rect.is_some() {
+            self.entries.insert(
+                Key::AppLogoMark,
+                Cached {
+                    rect,
+                    left: 0.0,
+                    top: 0.0,
+                },
+            );
+        }
+        rect
+    }
     fn glyph(&mut self, atlas: &HudAtlas, face: Face, id: ab_glyph::GlyphId, px: f32) -> Cached {
         let size = (px * 4.0).round() as u16;
         let key = Key::Glyph(face, id.0, size);
@@ -386,6 +432,50 @@ impl Cache {
         if rect.is_some() {
             self.entries.insert(
                 key,
+                Cached {
+                    rect,
+                    left: 0.0,
+                    top: 0.0,
+                },
+            );
+        }
+        rect
+    }
+    fn app_logo_mark(&mut self, atlas: &HudAtlas) -> Option<Rect> {
+        if let Some(c) = self.entries.get(&Key::AppLogoMark) {
+            return c.rect;
+        }
+        static MARK_RGBA: std::sync::OnceLock<(u32, u32, Vec<u8>)> = std::sync::OnceLock::new();
+        let (w, h, rgba) = MARK_RGBA.get_or_init(|| {
+            let bytes: &[u8] = include_bytes!("../../../../launcher/src-tauri/icons/128x128.png");
+            let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+            dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+            let mut reader = dec.read_info().expect("valid astucy logo png");
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(128 * 128 * 4)];
+            let info = reader.next_frame(&mut buf).expect("decode astucy logo frame");
+            buf.truncate(info.buffer_size());
+            let rgba_raw = match info.color_type {
+                png::ColorType::GrayscaleAlpha => buf
+                    .chunks_exact(2)
+                    .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                    .collect(),
+                _ => buf,
+            };
+            let mut out = Vec::with_capacity(rgba_raw.len());
+            for p in rgba_raw.chunks_exact(4) {
+                let lum = f32::from(p[0]) * 0.299
+                    + f32::from(p[1]) * 0.587
+                    + f32::from(p[2]) * 0.114;
+                let mask = ((lum - 42.0) / 110.0).clamp(0.0, 1.0);
+                let out_a = (mask * f32::from(p[3])).round().clamp(0.0, 255.0) as u8;
+                out.extend_from_slice(&[255, 255, 255, out_a]);
+            }
+            (info.width, info.height, out)
+        });
+        let rect = self.upload_rgba(atlas, *w, *h, rgba.clone());
+        if rect.is_some() {
+            self.entries.insert(
+                Key::AppLogoMark,
                 Cached {
                     rect,
                     left: 0.0,
@@ -748,6 +838,49 @@ pub fn fill_smooth_arc(
     }
 }
 
+/// Renders the pure-white cutout Astucy mark at `(cx, cy)` with size `size` (GUI px),
+/// unrotated and without the dark square backdrop.
+pub fn draw_astucy_mark(
+    atlas: &HudAtlas,
+    batch: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 || size <= 2.0 {
+        return;
+    }
+    let rect = with_cache(atlas, |c| {
+        let r = c.app_logo_mark(atlas);
+        if !c.pending.is_empty() {
+            batch.patches.extend(c.pending.drain(..));
+        }
+        r
+    });
+    let Some(rect) = rect else {
+        return;
+    };
+    let half = size * 0.5;
+    let tint = color::hex(0xFFFFFF, (a * 255.0).round() as u8);
+    batch.quad(
+        [
+            [cx - half, cy - half],
+            [cx + half, cy - half],
+            [cx + half, cy + half],
+            [cx - half, cy + half],
+        ],
+        [
+            [rect.u0, rect.v0],
+            [rect.u1, rect.v0],
+            [rect.u1, rect.v1],
+            [rect.u0, rect.v1],
+        ],
+        tint,
+    );
+}
+
 /// Renders the official Astucy app logo PNG at `(cx, cy)` with size `size` (GUI px),
 /// rotated by `angle_rad` with opacity `alpha`.
 pub fn draw_astucy_logo(
@@ -883,7 +1016,7 @@ fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let top = (ui.h - block) / 2.0;
     ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "ASTUCY");
     let tagline = format!(
-        "Astucy Client v0.3.2 · Rust Engine {}",
+        "Astucy Client v0.4.0 · Rust Engine {}",
         horizon_core::version::astucy_mc_version()
     );
     ui.text_centered(
